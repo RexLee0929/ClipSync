@@ -1,0 +1,17 @@
+<Project>
+
+  <!-- 版本与作者信息的唯一来源（规范 §十三.8）。改版本只改这里一处：
+       · 客户端运行时：clipsync_win/version.py 解析本文件（props 随包进 exe）；
+       · exe 版本资源与安装包文件名：tools/build_windows.py 据此现生成；
+       · 安装器：csproj Import 本文件，运行时从自身程序集读取版本号；
+       · tools/check_version.py 闸门校验 props / 程序 / PE 资源三处一致。 -->
+  <PropertyGroup>
+    <Version>1.0.0</Version>
+    <Company>Rex Lee</Company>
+    <Authors>Rex Lee</Authors>
+    <Product>ClipSync</Product>
+    <Copyright>Copyright © 2026 Rex Lee</Copyright>
+    <NeutralLanguage>zh-Hans</NeutralLanguage>
+  </PropertyGroup>
+
+</Project>

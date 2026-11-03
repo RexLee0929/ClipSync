@@ -1,0 +1,49 @@
+# 虚拟环境
+.venv/
+.build-venv/
+venv/
+
+# 构建产物
+build/
+dist/
+artifacts/
+installer/winforms/bin/
+installer/winforms/obj/
+installer/winforms/payload.zip
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 运行时数据 / 密钥（切勿提交）
+*.db
+*.db-wal
+*.db-shm
+storage/
+tls/
+*.key
+*.pem
+config.json
+vault.json
+vault.json.key
+settings.json
+
+# 源码运行时程序把配置放在 client/windows/config（与安装版一致）
+client/windows/config/
+
+# 同步基线和备份只留在发布区，不进仓库
+.sync-state.json
+.sync-state.json.tmp
+.sync-backup/
+
+# 日志
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

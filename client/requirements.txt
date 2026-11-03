@@ -1,0 +1,9 @@
+# ClipSync Windows 客户端运行时依赖
+cryptography>=42.0,<46
+requests>=2.32,<3
+
+# 界面（仅 PC 客户端需要）
+PyQt6>=6.6,<7
+
+# 打包（构建机需要，运行时不需要）
+# pyinstaller>=6.3

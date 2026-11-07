@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipsync-client"
-version = "1.0.0"
+version = "1.0.1"
 description = "ClipSync 端到端加密剪贴板同步客户端（协议核心 + Windows 桌面客户端）"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -10,27 +10,28 @@ import base64
 import copy
 import html
 import re
+import sys
 import time
 from typing import Dict, List, Optional
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QItemSelectionModel, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextOption
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFileDialog,
-    QFormLayout, QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QPushButton, QSizePolicy, QSpinBox, QStatusBar, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTabWidget,
     QScrollArea, QTextBrowser, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from clipsync_core.framing import KIND_FILE, KIND_IMAGE, KIND_TEXT, Preview
+from clipsync_core.framing import KIND_FILE, KIND_IMAGE, KIND_TEXT, KIND_VIDEO, Preview, display_kind
 from clipsync_win import dialog, icons, menu
 from clipsync_win.menu_builder import Menu, MenuBuilder
 from clipsync_win.theme import BODY, INK, LINE, Theme
 from clipsync_win.version import APP_NAME, version_string
 
-KIND_LABEL = {KIND_TEXT: "文本", KIND_IMAGE: "图片", KIND_FILE: "文件"}
+KIND_LABEL = {KIND_TEXT: "文本", KIND_IMAGE: "图片", KIND_VIDEO: "视频", KIND_FILE: "文件"}
 
 #: 内容预览列里挂缩略图的自定义 role（显示文字仍走 DisplayRole）
 THUMB_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -164,7 +165,7 @@ def preview_cell(pv: Optional[Preview], kind: int, mask: bool):
         if not text:
             return "(空文本)", "", None
         if mask:
-            return mask_text(text), "文本预览已遮罩：双击条目取回后可看全文", None
+            return mask_text(text), "文本预览已遮罩：双击内容可查看全文", None
         shown = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ⏎ ")
         return shown, text, None
     if kind == KIND_IMAGE:
@@ -174,7 +175,7 @@ def preview_cell(pv: Optional[Preview], kind: int, mask: bool):
         if thumb is not None:
             return (size or name or "图片"), tip, thumb
         # 没缩略图（上传时关掉了缩略图 / 老数据）：把尺寸和原因都写清楚
-        return " · ".join(x for x in (size, f"{name or '图片'}（无缩略图）") if x), tip, None
+        return " · ".join(x for x in (size, f"{name or '图片'}（无缩略图，双击查看图片）") if x), tip, None
     return (name or "(未命名)"), name, None
 
 
@@ -267,10 +268,10 @@ class PreviewDelegate(QStyledItemDelegate):
 
 
 class PreviewOverlay(QWidget):
-    """单击「内容预览」弹出的浮层：文本看全文、图片看大图。
+    """双击「内容预览」弹出的浮层：文本看全文、图片看大图。
 
     覆盖整个主窗口（半透明压暗）；点卡片以外的地方或按 Esc 关闭 —— 点图片本身不关闭，
-    想细看哪块就点哪块。双击仍然是「取回并复制」，不受影响。
+    想细看哪块就点哪块。
 
     图片要的是**原图**，所以由控制器按需下载（列表里只有 60px 缩略图）。
     """
@@ -623,9 +624,9 @@ class LoginDialog(dialog.DialogBase):
         form.addRow("", self.cb_insecure)
         form.addRow("", self.cb_proxy)
 
-        btn_ca = QPushButton("选择 CA 文件…")
+        btn_ca = QPushButton("选择 CA 文件")
         btn_ca.clicked.connect(self._pick_ca)
-        btn_probe = QPushButton("探测服务端证书指纹…")
+        btn_probe = QPushButton("探测服务端证书指纹")
         btn_probe.clicked.connect(self._probe)
         row = QHBoxLayout()
         row.addWidget(btn_ca)
@@ -638,7 +639,7 @@ class LoginDialog(dialog.DialogBase):
             self.btn_immediate_login = box.addButton("登录并立即保存", QDialogButtonBox.ButtonRole.ActionRole)
             self.btn_immediate_login.clicked.connect(self._login_now)
         # 注册走独立对话框（不和登录挤在一起）：这里只留一个入口
-        self.btn_register = box.addButton("注册新账号…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.btn_register = box.addButton("注册新账号", QDialogButtonBox.ButtonRole.ActionRole)
         box.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
         self.btn_login.setProperty("role", "primary")
         box.accepted.connect(self.accept)
@@ -655,7 +656,7 @@ class LoginDialog(dialog.DialogBase):
         lay.addLayout(row)
         hint = QLabel("保存只修改设置草稿，密码不会保存；登录或注册成功会立即保存账号及服务器配置，取消设置不能撤销。"
                       if config_mode else
-                      "还没有账号？点「注册新账号…」，用邀请码在这里建号。"
+                      "还没有账号？点「注册新账号」，用邀请码在这里建号。"
                       "密码不会上传：本地派生出「认证密钥」发送，服务器只保存它的散列值。")
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
@@ -1514,13 +1515,30 @@ class SettingsDialog(dialog.DialogBase):
         c1.addLayout(self._row("防抖延迟（毫秒）", self.sp_debounce))
         lay.addWidget(g1)
 
-        self.cb_auto_sync = QCheckBox("自动接收服务器最新内容")
+        server_group = QGroupBox("服务器同步")
+        server_layout = QGridLayout(server_group)
+        server_layout.setContentsMargins(12, 8, 12, 8)
+        self.cb_history_sync = QCheckBox("自动同步服务器历史列表")
+        self.cb_history_sync.setChecked(self.settings.auto_history_sync)
+        server_layout.addWidget(self.cb_history_sync, 0, 0, 1, 3)
+        history_label = QLabel("历史同步间隔（秒）")
+        sync_label = QLabel("最新内容接收间隔（秒）")
+        self.sp_history_interval = self._spin(1, 3600, self.settings.history_sync_interval_seconds)
+        server_layout.addWidget(history_label, 1, 0)
+        server_layout.addWidget(self.sp_history_interval, 1, 1)
+
+        self.cb_auto_sync = QCheckBox("自动接收服务器最新内容到剪贴板")
         self.cb_auto_sync.setChecked(self.settings.auto_sync)
-        lay.addWidget(self.cb_auto_sync)
+        server_layout.addWidget(self.cb_auto_sync, 2, 0, 1, 3)
+        self.sp_sync_interval = self._spin(1, 3600, self.settings.auto_sync_interval_seconds)
+        server_layout.addWidget(sync_label, 3, 0)
+        server_layout.addWidget(self.sp_sync_interval, 3, 1)
+        server_layout.setColumnStretch(2, 1)
         hint_sync = QLabel("开启后，服务器最新符合条件的新内容会自动写入本机剪贴板，可能覆盖现有内容。")
         hint_sync.setProperty("role", "hint")
         hint_sync.setWordWrap(True)
-        lay.addWidget(hint_sync)
+        server_layout.addWidget(hint_sync, 4, 0, 1, 3)
+        lay.addWidget(server_group)
 
         g2 = QGroupBox("上传与预览")
         c2 = QVBoxLayout(g2)
@@ -1609,7 +1627,7 @@ class SettingsDialog(dialog.DialogBase):
         self.ed_storage = QLineEdit(self.settings.storage_root)
         self.ed_storage.setPlaceholderText(paths.default_data_root())
         self.ed_storage.setToolTip("留空 = 使用默认位置")
-        b_browse = QPushButton("浏览…")
+        b_browse = QPushButton("浏览")
         b_default = QPushButton("默认")
         b_open = QPushButton("打开")
         for b in (b_browse, b_default, b_open):
@@ -1631,8 +1649,8 @@ class SettingsDialog(dialog.DialogBase):
 
         cfg_note = ("配置随安装目录" if paths.is_portable_config()
                     else f"安装目录不可写，配置已回落到 {paths.config_dir()}")
-        hint2 = QLabel(f"{cfg_note}。凭据、日志、缓存、取回文件的中转目录都放在数据目录下，"
-                       f"可改到任意可写路径（例如 D:\\ClipSyncData），"
+        hint2 = QLabel(f"{cfg_note}。数据目录存放凭据和日志；缓存与临时下载位于配置目录 Cache，"
+                       f"保存内容位于配置目录 Storage。数据目录可改到任意可写路径，"
                        f"默认 {paths.default_data_root()}；修改后会搬运已有凭据并重启生效。")
         hint2.setProperty("role", "hint")
         hint2.setWordWrap(True)
@@ -1666,6 +1684,9 @@ class SettingsDialog(dialog.DialogBase):
         f.addLayout(self._row("手动上传热键", self.ed_hotkey))
         hint_key = QLabel("点进输入框直接按下组合键即可录入（必须带 Ctrl / Alt / Shift / Win 之一）；"
                           "按 Backspace 清空 = 关闭热键。与其它程序冲突时保存后会提示。")
+        if getattr(sys, "_clipsync_dev", False):
+            self.ed_hotkey.setEnabled(False)
+            hint_key.setText("开发版为避免影响正式版，不支持注册全局热键。")
         hint_key.setProperty("role", "hint")
         hint_key.setWordWrap(True)
         f.addWidget(hint_key)
@@ -1790,6 +1811,11 @@ class SettingsDialog(dialog.DialogBase):
                 return
 
         running = self.controller.settings
+        if (getattr(sys, "_clipsync_dev", False)
+                and ((self.cb_auto.isChecked() and not running.auto_upload)
+                     or (self.cb_auto_sync.isChecked() and not running.auto_sync))
+                and not dialog.confirm(self, "开发版同步风险", "自动上传会修改共享服务器的数据；自动接收会覆盖系统剪贴板，影响正式版和其他程序。设置会在下次启动后继续生效。", "仍要开启")):
+            return
         if self._server_state(running) != self._server_baseline:
             dialog.error(self, "服务器设置已变化", "其他操作已更改服务器配置，请取消并重新打开设置。")
             return
@@ -1804,6 +1830,9 @@ class SettingsDialog(dialog.DialogBase):
                     break
         s.auto_upload = self.cb_auto.isChecked()
         s.auto_sync = self.cb_auto_sync.isChecked()
+        s.auto_history_sync = self.cb_history_sync.isChecked()
+        s.history_sync_interval_seconds = self.sp_history_interval.value()
+        s.auto_sync_interval_seconds = self.sp_sync_interval.value()
         s.auto_upload_text = self.cb_auto_text.isChecked()
         s.auto_upload_image = self.cb_auto_image.isChecked()
         s.auto_upload_file = self.cb_auto_file.isChecked()
@@ -1851,7 +1880,8 @@ class SettingsDialog(dialog.DialogBase):
 class HistoryWindow(QMainWindow):
     """一页式主窗口：菜单栏 + 内容区 + 状态栏（规范 §二）。"""
 
-    COLS = ["类型", "内容预览", "大小", "时间", "剩余有效期"]
+    COLS = ["类型", "内容预览", "复制", "大小", "时间", "剩余有效期"]
+    COLUMN_MIN_WIDTHS = (78, 180, 54, 90, 130, 120)
 
     def __init__(self, controller):
         super().__init__()
@@ -1881,6 +1911,8 @@ class HistoryWindow(QMainWindow):
         self._history_pending_item = None
         self._history_selection_changed = False
         self._history_rows_generation = 0
+        self._selection_generation = 0
+        self._selected_id_snapshot = frozenset()
         root = QHBoxLayout()
         root.setSpacing(12)
         root.addWidget(self._build_list_card(), 1)
@@ -1890,10 +1922,10 @@ class HistoryWindow(QMainWindow):
 
         self._build_status()
 
-        # 单击「内容预览」的浮层（文本看全文 / 图片看大图），盖住整个窗口
+        # 双击「内容预览」打开浮层，盖住整个窗口
         self.overlay = PreviewOverlay(self)
-        # 单击与双击共用一个入口：单击延时开预览，双击取消延时改去复制
-        self._preview_row = -1
+        # 预览请求可在选择变化时取消
+        self._preview_id = None
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.timeout.connect(self._open_preview)
@@ -1902,6 +1934,31 @@ class HistoryWindow(QMainWindow):
         super().resizeEvent(event)
         if getattr(self, "overlay", None) is not None and self.overlay.isVisible():
             self.overlay.setGeometry(self.rect())
+
+    def eventFilter(self, watched, event):                    # noqa: N802 - Qt 命名
+        if watched is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            QTimer.singleShot(0, self._fit_history_columns)
+        return super().eventFilter(watched, event)
+
+    def _fit_history_columns(self):
+        if self._history_columns_customized:
+            return
+        widths = list(self.COLUMN_MIN_WIDTHS)
+        widths[1] += max(0, self.table.viewport().width() - sum(widths))
+        self._fitting_history_columns = True
+        try:
+            for col, width in enumerate(widths):
+                self.table.horizontalHeader().resizeSection(col, width)
+        finally:
+            self._fitting_history_columns = False
+
+    def _history_column_resized(self, col, old_width, new_width):
+        if self._fitting_history_columns:
+            return
+        self._history_columns_customized = True
+        minimum = self.COLUMN_MIN_WIDTHS[col]
+        if new_width < minimum:
+            self.table.horizontalHeader().resizeSection(col, minimum)
 
     def request_cache_confirmation(self, callback):
         if self._cache_confirming:
@@ -1936,7 +1993,8 @@ class HistoryWindow(QMainWindow):
             if accepted:
                 if deleting and (rows_generation != self._history_rows_generation
                                  or self._history_selection_changed
-                                 or item_id != self.selected_id()):
+                                 or (set(item_id) != set(self.selected_ids()) if isinstance(item_id, tuple)
+                                     else item_id != self.selected_id())):
                     self.controller.flash("列表或选择已变化，删除已取消，请重新选择后重试。", level="warn")
                 else:
                     callback()
@@ -1990,6 +2048,7 @@ class HistoryWindow(QMainWindow):
             if not isinstance(builder, MenuBuilder):
                 continue
             builder.set_check("auto", "on", auto_upload)
+            builder.set_check("history-sync", "on", bool(getattr(self.controller.settings, "auto_history_sync", True)))
             builder.set_check("thumb", "on", thumbnails)
             builder.set_check("tray", "on", minimize_to_tray)
     # ------------------------------------------------------------------ 内容区
@@ -2009,9 +2068,16 @@ class HistoryWindow(QMainWindow):
         head.addSpacing(8)
         head.addWidget(self.lbl_count)
         head.addSpacing(14)
+        self.btn_refresh = QPushButton()
+        self.btn_refresh.setProperty("role", "icon")
+        self.btn_refresh.setFixedSize(26, 26)
+        self.btn_refresh.setIcon(icons.icon("refresh", INK, 16))
+        self.btn_refresh.setToolTip("刷新历史")
+        self.btn_refresh.clicked.connect(lambda _checked=False: self.controller.refresh())
+        head.addWidget(self.btn_refresh)
         head.addWidget(self._build_align_group())
         head.addStretch(1)
-        self.lbl_hint = QLabel("双击条目取回并复制；列表只拉预览，正文点开才下载")
+        self.lbl_hint = QLabel("双击内容查看预览；使用 Ctrl 或 Shift 多选")
         self.lbl_hint.setProperty("role", "hint")
         head.addWidget(self.lbl_hint)
         lay.addLayout(head)
@@ -2019,27 +2085,25 @@ class HistoryWindow(QMainWindow):
         self.table = QTableWidget(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setShowGrid(False)
+        self.table.setShowGrid(True)
+        self.table.setGridStyle(Qt.PenStyle.SolidLine)
+        self.table.setStyleSheet(f"QTableWidget {{ gridline-color: {LINE}; }}")
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(False)
         # 图标列只给「类型」用（类型块 20px）；图片缩略图不走图标，由 PreviewDelegate 画
         self.table.setIconSize(QSize(16, 16))
         self.table.setItemDelegateForColumn(1, PreviewDelegate(self.table))
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 78)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(2, 90)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(3, 130)
-        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(4, 120)
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self._history_columns_customized = False
+        self._fitting_history_columns = False
+        hh.sectionResized.connect(self._history_column_resized)
+        self.table.viewport().installEventFilter(self)
+        self._fit_history_columns()
         self.table.verticalHeader().setDefaultSectionSize(38)
-        self.table.doubleClicked.connect(self._on_double_click)
-        self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         self.table.itemSelectionChanged.connect(self._on_selection)
         # 排序自己做：数据在 self._raw_items 里，QTableWidget 的内置排序只会挪格子，
         # 选中态、缩略图角色都会错位
@@ -2058,7 +2122,6 @@ class HistoryWindow(QMainWindow):
     def _build_align_group(self) -> QWidget:
         """标题栏的对齐切换：靠左 / 居中 / 靠右。
 
-        用图标而不是文字：这块地方还要留给「双击条目取回并复制」的提示，
         三个小方块既省地方，又能一眼看出当前是哪种对齐。
         """
         box = QWidget()
@@ -2098,34 +2161,23 @@ class HistoryWindow(QMainWindow):
         self._render_rows()
 
     # ------------------------------------------------------------------ 预览
-    def _on_cell_clicked(self, row: int, col: int):
-        """单击「内容预览」列 = 看全文 / 看大图；其它列只是选中。
-
-        单击与双击共用一次点击：先起一个「双击间隔」的定时器，真双击时取消它，
-        所以双击「取回并复制」不会被预览打断。
-        """
-        self._preview_timer.stop()
-        self.controller.cancel_preview()
-        if col != 1 or row < 0:
+    def _on_cell_double_clicked(self, row: int, col: int):
+        """双击内容列查看文本或图片，其它列只选择。"""
+        if col != 1 or not 0 <= row < len(self.items):
             return
-        self._preview_row = row
-        self._preview_timer.start(max(200, QApplication.doubleClickInterval() + 20))
-
-    def _on_double_click(self, _index):
-        self._preview_timer.stop()                  # 双击：不要预览，去复制
         self.controller.cancel_preview()
-        self.controller.fetch_selected()
+        self._preview_id = self.items[row].id
+        self._open_preview()
 
     def _open_preview(self):
-        row = self._preview_row
-        if not (0 <= row < len(self.items)):
+        item_id = self._preview_id
+        if not any(item.id == item_id for item in self.items):
             return
-        item = self.items[row]
-        pv = self.previews.get(item.id)
-        kind = pv.kind if pv else KIND_FILE
-        if kind == KIND_FILE:
-            return                                  # 文件没有可预览的形态
-        self.controller.preview_item(item.id, kind)
+        pv = self.previews.get(item_id)
+        kind = display_kind(pv.kind, pv.name, pv.mime) if pv else KIND_FILE
+        if kind not in (KIND_TEXT, KIND_IMAGE):
+            return
+        self.controller.preview_item(item_id, kind)
 
     def _build_side_panel(self) -> QWidget:
         panel = QWidget()
@@ -2208,43 +2260,39 @@ class HistoryWindow(QMainWindow):
         lbl2.setProperty("role", "title")
         a.addWidget(lbl2)
 
-        self.btn_fetch = QPushButton("取回并复制到剪贴板")
-        self.btn_fetch.setProperty("role", "primary")
-        self.btn_fetch.clicked.connect(self.controller.fetch_selected)
-        a.addWidget(self.btn_fetch)
-
         row = QHBoxLayout()
         self.btn_upload = QPushButton("上传剪贴板")
         self.btn_upload.setIcon(icons.icon("upload", INK, 14))
         self.btn_upload.clicked.connect(self.controller.upload_clipboard_manual)
-        self.btn_file = QPushButton("上传文件…")
+        self.btn_file = QPushButton("上传文件")
         self.btn_file.setIcon(icons.icon("file", INK, 14))
         self.btn_file.clicked.connect(self.controller.upload_file_dialog)
         row.addWidget(self.btn_upload)
         row.addWidget(self.btn_file)
         a.addLayout(row)
 
-        row2 = QHBoxLayout()
-        for text, slot in (("另存为…", self.controller.save_selected),
-                           ("删除", self.controller.delete_selected)):
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            row2.addWidget(b)
-        a.addLayout(row2)
-
-        row3 = QHBoxLayout()
-        b24 = QPushButton("延长 24 小时")
-        b24.clicked.connect(lambda: self.controller.extend_selected(86400))
-        b7 = QPushButton("延长 7 天")
-        b7.clicked.connect(lambda: self.controller.extend_selected(7 * 86400))
-        row3.addWidget(b24)
-        row3.addWidget(b7)
-        a.addLayout(row3)
-
-        self.btn_clear = QPushButton("清空全部历史…")
-        self.btn_clear.setProperty("role", "link")
-        self.btn_clear.clicked.connect(self.controller.clear_all)
-        a.addWidget(self.btn_clear)
+        for buttons in (
+            (("btn_save_as", "另存为", "save-as", self.controller.save_selected),
+             ("btn_batch_save_as", "批量另存为", "save-as", self.controller.save_selected_batch)),
+            (("btn_save", "保存", "download", self.controller.save_to_storage),
+             ("btn_batch_save", "批量保存", "download", self.controller.save_batch_to_storage)),
+            (("btn_delete", "删除", "trash", self.controller.delete_one),
+             ("btn_batch_delete", "批量删除", "trash", self.controller.delete_batch)),
+            (("btn_extend_day", "延长24小时", "refresh", lambda: self.controller.extend_selected(86400)),
+             ("btn_extend_week", "延长7天", "refresh", lambda: self.controller.extend_selected(604800))),
+        ):
+            row = QHBoxLayout()
+            for name, text, icon_name, slot in buttons:
+                button = QPushButton(text)
+                button.setIcon(icons.icon(icon_name, INK, 14))
+                button.clicked.connect(lambda _checked=False, action=slot: action())
+                setattr(self, name, button)
+                row.addWidget(button)
+            a.addLayout(row)
+        self.btn_storage = QPushButton("打开存储目录")
+        self.btn_storage.setIcon(icons.icon("folder", INK, 14))
+        self.btn_storage.clicked.connect(self.controller.open_storage_dir)
+        a.addWidget(self.btn_storage)
         lay.addWidget(act)
 
         lay.addStretch(1)
@@ -2252,12 +2300,29 @@ class HistoryWindow(QMainWindow):
         return panel
 
     def _set_actions_enabled(self, on: bool):
-        if hasattr(self, "btn_fetch"):
-            self.btn_fetch.setEnabled(on)
+        count = len(self.selected_ids()) if on else 0
+        for name in ("btn_save_as", "btn_save", "btn_delete", "btn_extend_day", "btn_extend_week"):
+            if hasattr(self, name):
+                getattr(self, name).setEnabled(count == 1)
+        for name in ("btn_batch_save_as", "btn_batch_save", "btn_batch_delete"):
+            if hasattr(self, name):
+                getattr(self, name).setEnabled(count >= 2)
 
     def _on_selection(self):
+        current = frozenset(self.selected_ids())
+        if current != self._selected_id_snapshot:
+            self._selection_generation += 1
+            self._selected_id_snapshot = current
+            if getattr(self, "_preview_timer", None) is not None:
+                self.controller.cancel_preview()
         selected = self.selected_id()
-        if self._history_pending_item is not None and selected != self._history_pending_item:
+        timer = getattr(self, "_preview_timer", None)
+        if current != getattr(self, "_preview_selection", current) and timer is not None and timer.isActive():
+            timer.stop()
+        self._preview_selection = current
+        pending = self._history_pending_item
+        if pending is not None and (set(self.selected_ids()) != set(pending) if isinstance(pending, tuple)
+                                    else selected != pending):
             self._history_selection_changed = True
         self._set_actions_enabled(selected is not None)
 
@@ -2276,32 +2341,39 @@ class HistoryWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 渲染
     #: 类型列的排序顺序：按「文本 → 图片 → 文件」排，比按拼音/字母更符合找东西的直觉
-    KIND_ORDER = {KIND_TEXT: 0, KIND_IMAGE: 1, KIND_FILE: 2}
+    KIND_ORDER = {KIND_TEXT: 0, KIND_IMAGE: 1, KIND_VIDEO: 2, KIND_FILE: 3}
 
     def set_rows(self, items, previews):
+        items = list(items)
+        if items == self._raw_items and previews == self._raw_previews:
+            for row, item in enumerate(self.items):
+                cell = self.table.item(row, 5)
+                if cell is not None:
+                    cell.setText(human_remain(item.remain_seconds()))
+            return
         self._history_rows_generation += 1
-        self._raw_items = list(items)
+        self._raw_items = items
         self._raw_previews = previews
         self._render_rows()
 
     def _sort_key(self, it, col: int):
         if col == 0:
             pv = self._raw_previews.get(it.id)
-            return self.KIND_ORDER.get(pv.kind if pv else KIND_FILE, 9)
-        if col == 2:
-            return it.size
+            return self.KIND_ORDER.get(display_kind(pv.kind, pv.name, pv.mime) if pv else KIND_FILE, 9)
         if col == 3:
-            return it.created_at
+            return it.size
         if col == 4:
+            return it.created_at
+        if col == 5:
             return it.expires_at
         return 0
 
     def _on_header_clicked(self, col: int):
         """点表头按该列排序，再点一次反向。
 
-        「内容预览」列不参与排序：那一列单击是「看全文」，跟排序抢同一个手势。
+        「内容预览」和「复制」列不参与排序。
         """
-        if col == 1:
+        if col in (1, 2):
             return
         if self._sort_col == col:
             self._sort_desc = not self._sort_desc
@@ -2314,18 +2386,18 @@ class HistoryWindow(QMainWindow):
         if self._sort_col is not None:
             items.sort(key=lambda it: self._sort_key(it, self._sort_col),
                        reverse=self._sort_desc)
-        keep = self.selected_id()           # 重建会丢选中，先记下 id
+        keep = set(self.selected_ids())
         previews = self._raw_previews
         self.items = items
         self.previews = previews
-        self._preview_row = -1
         # 设置里可能关掉了遮罩；测试桩的 settings 没有这个字段，默认按「遮」
         mask = bool(getattr(self.controller.settings, "mask_text_preview", True))
         flag = self._ALIGN_FLAGS.get(self._align, Qt.AlignmentFlag.AlignCenter)
+        self.table.blockSignals(True)
         self.table.setRowCount(len(items))
         for r, it in enumerate(items):
             pv = previews.get(it.id)
-            kind = pv.kind if pv else KIND_FILE
+            kind = display_kind(pv.kind, pv.name, pv.mime) if pv else KIND_FILE
 
             def cell(text):
                 w = QTableWidgetItem(text)
@@ -2336,7 +2408,7 @@ class HistoryWindow(QMainWindow):
 
             # 类型：图标 + 文字（图标在类型前面，不再单独占一列）
             type_item = cell(KIND_LABEL.get(kind, "文件"))
-            type_item.setIcon(icons.icon({KIND_TEXT: "text", KIND_IMAGE: "image", KIND_FILE: "file"}.get(kind, "file"), INK, 16))
+            type_item.setIcon(icons.icon({KIND_TEXT: "text", KIND_IMAGE: "image", KIND_VIDEO: "video", KIND_FILE: "file"}.get(kind, "file"), INK, 16))
             self.table.setItem(r, 0, type_item)
 
             caption, tip, thumb = preview_cell(pv, kind, mask)
@@ -2349,9 +2421,15 @@ class HistoryWindow(QMainWindow):
                 self.table.setRowHeight(r, 38)
             self.table.setItem(r, 1, prev_item)
 
-            self.table.setItem(r, 2, cell(human_size(it.size)))
-            self.table.setItem(r, 3, cell(fmt_time(it.created_at)))
-            self.table.setItem(r, 4, cell(human_remain(it.remain_seconds())))
+            copy_button = QPushButton()
+            copy_button.setProperty("role", "icon")
+            copy_button.setIcon(icons.icon("copy", INK, 16))
+            copy_button.setToolTip("复制到剪贴板")
+            copy_button.clicked.connect(lambda _checked=False, item_id=it.id: self.controller.fetch_item(item_id))
+            self.table.setCellWidget(r, 2, copy_button)
+            self.table.setItem(r, 3, cell(human_size(it.size)))
+            self.table.setItem(r, 4, cell(fmt_time(it.created_at)))
+            self.table.setItem(r, 5, cell(human_remain(it.remain_seconds())))
 
         self.lbl_count.setText(f"{len(items)} 条" if items else "")
         hh = self.table.horizontalHeader()
@@ -2362,18 +2440,22 @@ class HistoryWindow(QMainWindow):
             hh.setSortIndicator(
                 self._sort_col,
                 Qt.SortOrder.DescendingOrder if self._sort_desc else Qt.SortOrder.AscendingOrder)
-        if keep:
-            for r, it in enumerate(items):
-                if it.id == keep:
-                    self.table.selectRow(r)
-                    break
+        self.table.clearSelection()
+        for r, it in enumerate(items):
+            if it.id in keep:
+                self.table.selectionModel().select(
+                    self.table.model().index(r, 0),
+                    QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        self.table.blockSignals(False)
         self._on_selection()
 
+    def selected_ids(self):
+        return [self.items[index.row()].id for index in self.table.selectionModel().selectedRows()
+                if 0 <= index.row() < len(self.items)]
+
     def selected_id(self) -> Optional[str]:
-        row = self.table.currentRow()
-        if row < 0 or row >= len(self.items):
-            return None
-        return self.items[row].id
+        ids = self.selected_ids()
+        return ids[0] if ids else None
 
     # ------------------------------------------------------------------ 状态
     def set_phase(self, text: str, error: bool = False):
@@ -2482,7 +2564,7 @@ class HistoryWindow(QMainWindow):
             previous = m.addAction("上一页") if start else None
             following = m.addAction("下一页") if start + page_size < len(profiles) else None
             m.addSeparator()
-            settings_action = m.addAction(icons.icon("settings", INK, 16), "服务器设置…")
+            settings_action = m.addAction(icons.icon("settings", INK, 16), "服务器设置")
             m.setFixedWidth(max(1, min(m.sizeHint().width(), 420, bounds.width())))
             hint = m.sizeHint()
             if hint.height() > bounds.height() and page_size > 1:

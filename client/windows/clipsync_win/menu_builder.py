@@ -68,6 +68,8 @@ class Menu(QMenu):
         self.setWindowFlags(self.windowFlags()
                             | Qt.WindowType.NoDropShadowWindowHint
                             | Qt.WindowType.FramelessWindowHint)
+        # 弹出布局前设置最小宽度；Python 的 sizeHint 覆盖不会被 Qt 内部布局采用。
+        self.aboutToShow.connect(lambda: self.setMinimumWidth(self._needed_width()))
 
     # ------------------------------------------------------------------ 外观
     def _no_round_corners(self):
@@ -107,11 +109,11 @@ class Menu(QMenu):
             if action.isSeparator() or not action.isVisible():
                 continue
             name, gesture = _split(action.text())
-            w = self._TEXT_X + fm.horizontalAdvance(name)
-            if gesture:
-                w += 22 + fm.horizontalAdvance(gesture)
+            reserved = (24 if action.menu() is not None else
+                        22 + fm.horizontalAdvance(gesture) if gesture else 10)
+            w = self._TEXT_X + fm.horizontalAdvance(name) + reserved
             best = max(best, w)
-        return best + 12 + 2 * (self._PAD + 1)
+        return best + 2 * (self._PAD + 1) + 2
 
     def sizeHint(self) -> QSize:                     # noqa: N802 - Qt 命名
         base = super().sizeHint()
@@ -132,6 +134,8 @@ class Menu(QMenu):
             if not action.isVisible():
                 continue
             rect = self.actionGeometry(action).intersected(self.rect().adjusted(self._PAD, 0, -self._PAD, 0))
+            # QMenu 缓存的条目宽度可能小于弹层最小宽度；横向绘制使用卡片的内容区。
+            rect.setRight(self.width() - self._PAD - 1)
             if action.isSeparator():
                 # 分隔线：1px，左右各留 10（QSS 的 margin 对它无效）
                 y = rect.center().y()

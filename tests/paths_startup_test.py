@@ -22,6 +22,7 @@ os.environ["CLIPSYNC_DATA_DIR"] = os.path.join(_TMP, "default-data")
 
 from clipsync_win import paths, registry  # noqa: E402
 from clipsync_win.config import START_MODES, Settings  # noqa: E402
+from clipsync_win.version import version_string  # noqa: E402
 from _fake_registry import install as install_fake_registry  # noqa: E402
 
 install_fake_registry()
@@ -43,10 +44,11 @@ def main():
     check(paths.is_portable_config() or d["config"] == os.environ["CLIPSYNC_CONFIG_DIR"],
           "配置优先放在安装目录（不可写时回落）")
     check(d["data_root"] == os.path.abspath(os.environ["CLIPSYNC_DATA_DIR"]), "默认数据目录可被环境变量覆盖")
-    for key in ("logs", "cache", "temp"):
+    for key in ("storage", "logs", "cache", "temp"):
         check(os.path.isdir(d[key]), f"{key} 目录已建立")
-        check(os.path.normcase(d[key]).startswith(os.path.normcase(d["data_root"])),
-              f"{key} 位于数据目录之下")
+        root = d["data_root"] if key == "logs" else d["config"]
+        check(os.path.commonpath([os.path.normcase(d[key]), os.path.normcase(root)]) == os.path.normcase(root),
+              f"{key} 位于预期目录之下")
 
     print("\n[B] 自定义数据目录（设置里可改）")
     custom = os.path.join(_TMP, "D盘数据")
@@ -55,8 +57,17 @@ def main():
     check(paths.is_custom_data_root(), "能识别为自定义目录")
     check(paths.vault_file().startswith(os.path.abspath(custom)), "凭据文件跟着数据目录走")
     check(paths.log_dir().startswith(os.path.abspath(custom)), "日志目录跟着数据目录走")
-    check(paths.cache_dir().startswith(os.path.abspath(custom)), "缓存目录跟着数据目录走")
-    check(paths.temp_dir().startswith(os.path.abspath(custom)), "临时目录跟着数据目录走")
+    check(paths.storage_dir() == os.path.join(paths.config_dir(), "Storage"), "保存目录位于配置目录的 Storage")
+    check(paths.cache_dir() == os.path.join(paths.config_dir(), "Cache"), "缓存目录位于配置目录的 Cache")
+    check(paths.temp_dir() == os.path.join(paths.cache_dir(), "temp"), "临时目录位于 Cache 下")
+    legacy_temp = os.path.join(custom, "temp")
+    os.makedirs(legacy_temp, exist_ok=True)
+    legacy_file = os.path.join(legacy_temp, "existing.bin")
+    with open(legacy_file, "wb") as f:
+        f.write(b"existing")
+    paths.ensure_layout()
+    with open(legacy_file, "rb") as f:
+        check(f.read() == b"existing", "旧临时文件保留且不迁移")
     check(paths.is_dir_writable(custom), "自定义目录可写")
 
     # 搬运凭据
@@ -213,7 +224,7 @@ def main():
         ok = registry.write_uninstall_info(r"C:\Fake\unins000.exe")
         info = registry.read_install_info()
         check(bool(ok) and info.get("DisplayName") != "", "写入后能读到安装登记")
-        check(info.get("DisplayVersion") == "1.0.0", f"版本号正确：{info.get('DisplayVersion')}")
+        check(info.get("DisplayVersion") == version_string(), f"版本号正确：{info.get('DisplayVersion')}")
         check('"' in (info.get("UninstallString") or ""), "卸载命令行带引号")
         check(info.get("InstallLocation") != "", "记录了安装位置")
         registry.clear_uninstall_info()

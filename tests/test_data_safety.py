@@ -321,6 +321,97 @@ class DataSafetyTests(unittest.TestCase):
             self.assertFalse((dst / 'vault.json').exists())
 
 
+class SaveSelectedTests(unittest.TestCase):
+    def make_controller(self, payload):
+        from types import SimpleNamespace
+        client = mock.Mock()
+        client.download.return_value = payload
+        window = mock.Mock()
+        window.selected_id.return_value = 'item'
+        window.selected_ids.return_value = ['item']
+        window._selection_generation = 0
+        window.previews = {}
+        return SimpleNamespace(client=client, window=window, pool=mock.Mock(),
+                               _auth_generation=1, _quitting=False, _ensure=lambda: True,
+                               _handle_error=mock.Mock(), flash=mock.Mock())
+
+    def test_suggested_names_and_save_without_preview(self):
+        from clipsync_core.framing import Payload, KIND_TEXT, KIND_IMAGE, KIND_FILE
+        from clipsync_win.app import Controller
+        cases = [
+            (Payload(KIND_TEXT, '', 'text/plain', b'text'), 'clipboard.txt'),
+            (Payload(KIND_IMAGE, '', 'image/jpeg', b'jpeg'), 'clipboard.jpg'),
+            (Payload(KIND_IMAGE, '', 'image/png', b'png'), 'clipboard.png'),
+            (Payload(KIND_FILE, 'folder/报告.pdf', 'application/pdf', b'file'), '报告.pdf'),
+            (Payload(KIND_IMAGE, '', 'image/gif', b'gif'), 'clipboard.gif'),
+            (Payload(KIND_IMAGE, '', 'image/webp', b'webp'), 'clipboard.webp'),
+            (Payload(KIND_IMAGE, '', 'image/heic', b'heic'), 'clipboard.heic'),
+            (Payload(KIND_IMAGE, '', 'image/heif', b'heif'), 'clipboard.heif'),
+            (Payload(KIND_FILE, '', 'application/unknown', b'bin'), 'clipboard.bin'),
+            (Payload(KIND_FILE, '../bad:name.txt', '', b'data'), 'bad_name.txt'),
+            (Payload(KIND_FILE, 'CON.txt', '', b'data'), 'clipboard.bin'),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            for payload, expected in cases:
+                with self.subTest(expected=expected):
+                    c = self.make_controller(payload)
+                    path = str(Path(d) / 'output')
+                    with mock.patch('clipsync_win.app.QFileDialog.getSaveFileName', return_value=(path, '')) as dialog:
+                        Controller.save_selected(c)
+                        dialog.assert_not_called()
+                        call = c.pool.submit.call_args
+                        result = call.args[0]()
+                        call.kwargs['on_done'](result)
+                        dialog.assert_called_once_with(c.window, '另存为', expected)
+                    c.client.download.assert_called_once_with('item')
+                    self.assertEqual(Path(path).read_bytes(), payload.body)
+
+    def test_cancel_failure_and_stale_requests_never_write(self):
+        from clipsync_core.framing import Payload, KIND_TEXT
+        from clipsync_win.app import Controller
+        payload = Payload(KIND_TEXT, '', 'text/plain', b'new')
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'existing.txt'
+            path.write_bytes(b'original')
+            for mode in ('cancel', 'selection', 'selection_returned', 'client', 'generation', 'quit', 'dialog_change', 'failure', 'new_request'):
+                with self.subTest(mode=mode):
+                    c = self.make_controller(payload)
+                    with mock.patch('clipsync_win.app.QFileDialog.getSaveFileName') as dialog:
+                        Controller.save_selected(c)
+                        call = c.pool.submit.call_args
+                        if mode == 'cancel':
+                            dialog.return_value = ('', '')
+                        elif mode == 'dialog_change':
+                            def change(*args):
+                                c.window._selection_generation += 1
+                                return str(path), ''
+                            dialog.side_effect = change
+                        else:
+                            dialog.return_value = (str(path), '')
+                        if mode == 'selection':
+                            c.window.selected_id.return_value = 'other'
+                            c.window._selection_generation += 1
+                        elif mode == 'selection_returned':
+                            c.window._selection_generation += 2
+                        elif mode == 'client':
+                            c.client = mock.Mock()
+                        elif mode == 'generation':
+                            c._auth_generation += 1
+                        elif mode == 'quit':
+                            c._quitting = True
+                        elif mode == 'new_request':
+                            Controller.save_selected(c)
+                        if mode == 'failure':
+                            call.kwargs['on_error'](ValueError('failed'))
+                            c._handle_error.assert_called_once()
+                        else:
+                            call.kwargs['on_done'](call.args[0]())
+                        if mode not in ('cancel', 'dialog_change'):
+                            dialog.assert_not_called()
+                        self.assertEqual(path.read_bytes(), b'original')
+                        c.flash.assert_not_called()
+
+
 class ControllerSafetyTests(unittest.TestCase):
     def test_first_start_empty_profiles_registration(self):
         import json
@@ -750,7 +841,7 @@ class ControllerSafetyTests(unittest.TestCase):
         from clipsync_win.app import Controller
         c = SimpleNamespace(_quitting=False, hotkeys=mock.Mock(), app=mock.Mock(), _save_geometry=mock.Mock(),
                             save_settings=mock.Mock(side_effect=OSError('full')), log=mock.Mock(),
-                            set_phase=mock.Mock(), clip_timer=mock.Mock(), sync_timer=mock.Mock(), latency_timer=mock.Mock(),
+                            set_phase=mock.Mock(), clip_timer=mock.Mock(), sync_timer=mock.Mock(), history_timer=mock.Mock(), latency_timer=mock.Mock(),
                             tray=mock.Mock(), guard=mock.Mock(), pool=SimpleNamespace(_live=[]))
         c._finish_quit = lambda: Controller._finish_quit(c)
         c.pool.shutdown = lambda callback: callback()
@@ -951,19 +1042,20 @@ class ControllerSafetyTests(unittest.TestCase):
         from clipsync_win.app import Controller
         original = mock.Mock()
         c = SimpleNamespace(window=mock.Mock(), client=original, pool=mock.Mock(), _auth_generation=1,
-                            _ensure=lambda: True, _handle_error=mock.Mock(), flash=mock.Mock(), refresh=mock.Mock())
-        c.window.selected_id.return_value = 'id'
+                            _quitting=False, _ensure=lambda: True, _handle_error=mock.Mock(), flash=mock.Mock(), refresh=mock.Mock())
+        c.window.selected_ids.return_value = ['id']
         Controller.delete_selected(c)
         c.pool.submit.assert_not_called()
         callback, item_id = c.window.request_history_confirmation.call_args.args
-        self.assertEqual(item_id, 'id')
+        self.assertEqual(item_id, ('id',))
         callback()
         c.client = mock.Mock()
         c._auth_generation += 1
-        c.pool.submit.call_args.args[0]()
-        original.delete.assert_called_once_with('id')
-        c.pool.submit.call_args.kwargs['on_done'](None)
-        c.flash.assert_not_called()
+        result = c.pool.submit.call_args.args[0]()
+        original.delete.assert_not_called()
+        self.assertEqual(result, (0, [], 1))
+        c.pool.submit.call_args.kwargs['on_done'](result)
+        c.flash.assert_called_once()
         c.refresh.assert_not_called()
 
     def test_history_confirmation_rechecks_identity_and_blocks_duplicates(self):
@@ -971,10 +1063,10 @@ class ControllerSafetyTests(unittest.TestCase):
         from clipsync_win.app import Controller
         c = SimpleNamespace(window=mock.Mock(), client=mock.Mock(), pool=mock.Mock(), _auth_generation=1,
                             _ensure=lambda: True, _handle_error=mock.Mock(), flash=mock.Mock(), refresh=mock.Mock())
-        c.window.selected_id.return_value = 'first'
+        c.window.selected_ids.return_value = ['first']
         Controller.delete_selected(c)
         callback = c.window.request_history_confirmation.call_args.args[0]
-        c.window.selected_id.return_value = 'second'
+        c.window.selected_ids.return_value = ['second']
         callback()
         c.pool.submit.assert_not_called()
         self.assertIn('删除已取消', c.flash.call_args.args[0])
@@ -1218,10 +1310,11 @@ class ControllerSafetyTests(unittest.TestCase):
                     c.client = mock.Mock()
                     c.client.state = SimpleNamespace(username='alice')
                     c._auth_generation = 1
+                    c._quitting = False
                     c.settings = SimpleNamespace(history_limit=5)
                     c.pool = mock.Mock()
                     c.window = mock.Mock()
-                    c.window.selected_id.return_value = 'old'
+                    c.window.selected_ids.return_value = ['old']
                     c.profile = lambda: SimpleNamespace(url='https://a.test', username='alice')
                     c._ensure = lambda: True
                     c.flash = mock.Mock()
@@ -1234,7 +1327,7 @@ class ControllerSafetyTests(unittest.TestCase):
                         c.clear_all()
                     c.window.request_history_confirmation.call_args.args[0]()
                     mutation = c.pool.submit.call_args
-                    mutation.kwargs['on_done']({'removed': 1})
+                    mutation.kwargs['on_done']((1, [], 0) if operation == 'delete' else {'removed': 1})
                     new = c.pool.submit.call_args
                     new.kwargs['on_done'](([], {}, {}))
                     if stale_result == 'done':
@@ -1261,7 +1354,7 @@ class ControllerSafetyTests(unittest.TestCase):
                     c.settings = SimpleNamespace(history_limit=5)
                     c.pool = mock.Mock()
                     c.window = mock.Mock()
-                    c.window.selected_id.return_value = 'id'
+                    c.window.selected_ids.return_value = ['id']
                     c.profile = lambda: SimpleNamespace(url='https://a.test', username='alice')
                     c._ensure = lambda: True
                     c._handle_error = mock.Mock()
@@ -1273,7 +1366,7 @@ class ControllerSafetyTests(unittest.TestCase):
                     mutation = c.pool.submit.call_args
                     mutation.kwargs['on_error']('offline')
                     old.kwargs[stale_result](([], {}, {}) if stale_result == 'on_done' else 'old failure')
-                    c._handle_error.assert_called_once_with('offline', '删除失败' if operation == 'delete' else '清空失败')
+                    c._handle_error.assert_called_once_with('offline', '删除失败，部分条目可能已删除' if operation == 'delete' else '清空失败')
                     c._on_refreshed.assert_not_called()
                     c.refresh()
                     latest = c.pool.submit.call_args
@@ -1356,14 +1449,42 @@ class ControllerSafetyTests(unittest.TestCase):
             self.assertIn('fail', c._report.call_args.args[1])
             self.assertEqual(c._report.call_args.kwargs['level'], 'warn')
 
+    def test_nested_cache_cleanup_preserves_clipboard_reference(self):
+        from types import SimpleNamespace
+        from clipsync_win.app import Controller
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / 'Cache'
+            temp = cache / 'temp'
+            temp.mkdir(parents=True)
+            keep, other = temp / 'keep', cache / 'other'
+            keep.write_text('keep')
+            other.write_text('delete')
+            url = SimpleNamespace(isLocalFile=lambda: True, toLocalFile=lambda: str(keep))
+            mime = SimpleNamespace(hasUrls=lambda: True, urls=lambda: [url])
+            clipboard = SimpleNamespace(mimeData=lambda: mime)
+            c = SimpleNamespace(_report=mock.Mock())
+            with mock.patch('clipsync_win.app.QApplication.clipboard', return_value=clipboard), \
+                 mock.patch.object(paths, 'cache_dir', return_value=str(cache)), \
+                 mock.patch.object(paths, 'temp_dir', return_value=str(temp)):
+                Controller._clear_cache_confirmed(c)
+                self.assertTrue(keep.exists())
+                self.assertFalse(other.exists())
+                self.assertEqual(c._report.call_args.kwargs['level'], 'ok')
+                mime.hasUrls = lambda: False
+                Controller._clear_cache_confirmed(c)
+                self.assertFalse(temp.exists())
+                self.assertEqual(c._report.call_args.kwargs['level'], 'ok')
+                Controller._clear_cache_confirmed(c)
+                self.assertEqual(c._report.call_args.kwargs['level'], 'ok')
+
     def test_image_decode_failure_not_success(self):
         from types import SimpleNamespace
         from clipsync_win.app import Controller
         from clipsync_core.framing import KIND_IMAGE
         c = SimpleNamespace(window=mock.Mock(), client=mock.Mock(), pool=mock.Mock(), _auth_generation=1,
-                            _ensure=lambda: True, _handle_error=mock.Mock(), flash=mock.Mock(), last_sig='')
+                            _ensure=lambda: True, _handle_error=mock.Mock(), flash=mock.Mock(), last_sig='', _quitting=False)
         c.window.selected_id.return_value = 'id'
-        Controller.fetch_selected(c)
+        Controller.fetch_item(c, 'id')
         done = c.pool.submit.call_args.kwargs['on_done']
         with mock.patch('clipsync_win.app.cb.set_clipboard', return_value=False):
             done(SimpleNamespace(kind=KIND_IMAGE, body=b'bad', name='', mime=''))
@@ -1448,7 +1569,7 @@ class WorkerShutdownTests(unittest.TestCase):
         loop = QEventLoop()
         c = SimpleNamespace(_quitting=False, hotkeys=mock.Mock(), app=mock.Mock(),
             _save_geometry=mock.Mock(), save_settings=mock.Mock(), log=mock.Mock(),
-            set_phase=mock.Mock(), clip_timer=mock.Mock(), sync_timer=mock.Mock(),
+            set_phase=mock.Mock(), clip_timer=mock.Mock(), sync_timer=mock.Mock(), history_timer=mock.Mock(),
             latency_timer=mock.Mock(), tray=mock.Mock(), guard=mock.Mock(), pool=pool)
         c.app.quit.side_effect = loop.quit
         c._finish_quit = lambda: Controller._finish_quit(c)

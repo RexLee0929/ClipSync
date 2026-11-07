@@ -30,7 +30,9 @@ build-installer.cmd
 
 `build.cmd` 和 `build-installer.cmd` 由 `tools/write_cmd.py` 生成，使用 GBK 编码。需要改命令内容时先改生成模板，再生成脚本，避免直接用 UTF-8 覆盖。
 
-安装器的项目文件将根目录 `README.md` 作为资源嵌入。改完 README 后，已有安装包不会自动更新；需要重新构建安装器才能带上新说明。
+`python tools\build_windows.py --dev` 生成独立开发版程序，输出到 `artifacts\ClipSync-Dev\`，不生成安装包。开发版由 `client/windows/dev_runtime_hook.py` 注入 `sys._clipsync_dev` 标记：配置与数据固定放在 `%LOCALAPPDATA%\ClipSync-Dev`，不注册全局热键、不写自启动，默认关闭自动同步历史；单实例标记也与正式版分开，因此两者可以并存。这些分支只对开发版生效，不要写进用户文档。
+
+安装器的项目文件将根目录 `README.md` 作为资源嵌入；`resources/ABOUT.md` 随程序本体打包，并会经 `payload.zip` 一起进入安装包。改完 README 后，已有安装包不会自动更新，需要重新构建安装器；改完 ABOUT 后要先重新构建程序本体并重做 `payload.zip`，再重新构建安装器，否则新安装包里仍是旧的关于框文案。
 
 ### 版本号
 
@@ -41,6 +43,7 @@ build-installer.cmd
 ```text
 client/clipsync_core/            加密、帧格式、API、TLS、凭据保管库
 client/windows/main.py           客户端入口
+client/windows/dev_runtime_hook.py  开发版运行时标记（仅 `--dev` 构建注入）
 client/windows/clipsync_win/     主控、界面、剪贴板、热键、路径和设置
 installer/version.props          客户端版本与产品元数据
 installer/winforms/              安装 / 卸载向导
@@ -54,7 +57,7 @@ docs/                            协议与历史说明
 
 | 需求 | 修改位置 |
 |---|---|
-| 增加菜单项 | 在 `menu.py` 的数据表增加条目，在 `ui.py` 的分发器接入实际操作 |
+| 增加菜单项 | 在 `menu.py` 的数据表增加条目，由 `menu_builder.py` 建树并计算自绘宽度，`ui.py` 的 `run_item` 分发到 `app.py` 的控制器方法 |
 | 增加设置 | 在 `config.py` 定义默认值，在 `ui.py` 添加控件及保存逻辑，在 `app.py` 应用行为并补测试 |
 | 修改服务器配置 | 检查设置草稿、保存、登录 / 注册立即落盘和连接切换逻辑；保留取消设置时的隔离行为 |
 | 修改剪贴板行为 | 检查 `clipboard.py` 的读取顺序和写入方式，以及 `app.py` 的去重、自动接收和回环保护 |
@@ -76,7 +79,7 @@ python tools\check_version.py --stage source
 python tools\ui_render.py
 ```
 
-`run_all.py` 包含协议、TLS、目录与启动、静默启动、界面、服务器配置、单实例、跨端互操作和 pytest 安全闸门。部分测试依赖打包产物、Node.js、独立服务端源码或图标素材；缺少条件时应按实际结果报告，不把跳过当作通过。`ui_render.py` 用离屏渲染检查界面。
+`run_all.py` 包含协议、TLS、目录与启动、静默启动、界面、服务器配置、关窗行为、单实例、界面规范、跨端互操作和 pytest 安全闸门。部分测试依赖打包产物、Node.js、独立服务端源码或图标素材；缺少条件时应按实际结果报告，不把跳过当作通过。`ui_render.py` 用离屏渲染检查界面。`tests/` 下另有按专题组织的 pytest 用例（如 `test_history_ui_101.py`、`test_batch_controller_101.py`、`test_save_atomic_101.py`、`test_filetypes.py`、`test_dev_isolation.py`），它们不在 `run_all.py` 的清单里，需要另跑 `python -m pytest tests` 才会执行。
 
 安装器端到端验证由 `python tools\e2e_installer.py` 执行，会进行安装、注册表 / 快捷方式检查和卸载；先检查测试使用的隔离目录及其副作用，再决定是否运行。不要把自动化测试指向真实安装目录。
 
@@ -91,7 +94,8 @@ python tools\ui_render.py
 - 明文 HTTP 调试选项目前仅检查是否开启，未校验目标是否为回环地址；不要把界面提示当成访问控制。修改时应覆盖远程地址与回环地址测试。
 - 卸载器点「卸载」时才检查运行占用，用户确认后才尝试结束进程；未完全删除时不能报告成功。目前安装目录遍历删除发生在自定义数据目录保护判断之前，若数据目录嵌在安装目录中，其内容仍可能被删除；修复前不要这样配置。
 - 取回文件时临时文件供剪贴板引用；清缓存时必须保护当前剪贴板引用的文件。
+- 自动同步历史与自动接收是两个独立定时器；改刷新逻辑要覆盖手动刷新在途时跳过自动刷新、选区变化使预览请求失效，以及保存设置后定时器间隔即时生效。
 
 ## 同步到发布区
 
-`tools/sync_to_code.py` 默认只预演；`--apply` 才写入目标，目标可由 `--dest` 或 `CLIPSYNC_PUBLISH_DIR` 指定。它按白名单同步并检查上次同步基线，遇到目标外部改动会停止；当前实现不会自动创建备份。新增需要发布的文件时先核对 `SOURCE_FILES` / `SOURCE_DIRS` 并预演。`--prune` 会删除发布区多余文件，不要未经确认使用。
+`tools/sync_to_code.py` 默认只预演；`--apply` 才写入目标，目标可由 `--dest` 或 `CLIPSYNC_PUBLISH_DIR` 指定。它按白名单同步，并用发布区的 `.sync-state.json` 记录上次同步的哈希；发布区文件被外部改动时会停止，当前实现不会自动创建备份，也没有 `--force` 可以绕过。首次在没有基线的非空发布区同步时才需要 `--adopt-baseline`。新增需要发布的文件时先核对 `SOURCE_FILES` / `SOURCE_DIRS` 并预演。`--prune` 会删除发布区多余文件，不要未经确认使用。

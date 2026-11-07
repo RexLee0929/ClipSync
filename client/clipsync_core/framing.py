@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import struct
 from dataclasses import dataclass
 from typing import Optional
@@ -25,6 +26,22 @@ VERSION = 1
 KIND_TEXT = 1
 KIND_IMAGE = 2
 KIND_FILE = 3
+# 仅用于客户端展示，不能写入服务端协议。
+KIND_VIDEO = 4
+
+
+def display_kind(kind: int, name: str = "", mime: str = "") -> int:
+    if kind != KIND_FILE:
+        return kind
+    media_type = (mime or "").split(";", 1)[0].strip().lower()
+    if not media_type or media_type == "application/octet-stream":
+        media_type = (mimetypes.guess_type(name or "")[0] or "").lower()
+    if media_type.startswith("image/"):
+        return KIND_IMAGE
+    if media_type.startswith("video/"):
+        return KIND_VIDEO
+    return KIND_FILE
+
 
 KIND_NAME = {KIND_TEXT: "text", KIND_IMAGE: "image", KIND_FILE: "file"}
 NAME_TO_KIND = {v: k for k, v in KIND_NAME.items()}

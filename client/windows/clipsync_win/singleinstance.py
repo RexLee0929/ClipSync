@@ -116,7 +116,7 @@ class SingleInstanceGuard(QObject):
         super().__init__(parent)
         # 测试/多实例场景用 CLIPSYNC_INSTANCE_TAG 隔离互斥量与本地套接字，
         # 免得自动化测试被「用户正开着的那份」挡下来。
-        tag = (os.environ.get("CLIPSYNC_INSTANCE_TAG") or "").strip()
+        tag = "Dev" if getattr(sys, "_clipsync_dev", False) else (os.environ.get("CLIPSYNC_INSTANCE_TAG") or "").strip()
         self.tag = tag
         # Local 命名空间按 Windows 会话隔离；管道名称也使用相同的会话身份。
         session = 0

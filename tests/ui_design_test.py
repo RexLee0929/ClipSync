@@ -175,7 +175,7 @@ def main():
               "确认期间选中项改变不执行删除并提示重试")
     win.selected_id = lambda: "first"
     def refreshed_rows(*args, **kwargs):
-        win.set_rows([], {})
+        win.set_rows([], {"changed": None})
         return True
     with patch("clipsync_win.ui.dialog.confirm", side_effect=refreshed_rows), \
          patch.object(win.controller, "flash") as flash:
@@ -184,7 +184,7 @@ def main():
               and flash.call_args.kwargs["level"] == "warn" and "重试" in flash.call_args.args[0],
               "确认期间列表刷新不执行删除并提示重试")
     def cancel_after_refresh(*args, **kwargs):
-        win.set_rows([], {})
+        win.set_rows([], {"changed-again": None})
         return False
     with patch("clipsync_win.ui.dialog.confirm", side_effect=cancel_after_refresh), \
          patch.object(win.controller, "flash") as flash:
@@ -689,7 +689,7 @@ def main():
     lg = LoginDialog(None, Profile(), "登录 ClipSync", controller=_RegCtl)
     lg_btns = [b.text() for b in lg.findChildren(__import__(
         "PyQt6.QtWidgets", fromlist=["QPushButton"]).QPushButton)]
-    check(any("注册新账号" in t for t in lg_btns), "登录框有「注册新账号…」入口")
+    check("注册新账号" in lg_btns, "登录框有「注册新账号」入口")
     check(lg.btn_register.isVisibleTo(lg), "登录流程里注册入口是可见的")
     check(not hasattr(lg, "ed_pass2"), "登录框本身没有「确认密码」（不和登录挤在一起）")
     lg.ed_user.setText("testuser")
@@ -1024,7 +1024,7 @@ def main():
           "坏缩略图不炸，退回文字说明")
 
     # 列表列：图标并进「类型」列，缩略图在「内容预览」列
-    check(HIST_COLS[0] == "类型" and len(HIST_COLS) == 5,
+    check(HIST_COLS[:3] == ["类型", "内容预览", "复制"] and len(HIST_COLS) == 6,
           f"列头是「类型 / 内容预览 / …」（{HIST_COLS}）")
     # 连接卡片底部是三个按钮，不是一个「账号 / 服务器…」菜单入口
     btns = [win.btn_account.text(), win.btn_switch.text(), win.btn_server.text()]
@@ -1049,6 +1049,24 @@ def main():
            "i1": Preview(kind=KIND_IMAGE, name="a.png", width=10, height=10),
            "f1": Preview(kind=KIND_FILE, name="a.pdf")}
     win.set_rows(rows, pvs)
+    from PyQt6.QtCore import QItemSelectionModel
+    for row in (0, 2):
+        win.table.selectionModel().select(win.table.model().index(row, 0),
+            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    check(set(win.selected_ids()) == {"t1", "f1"}, "历史支持多选")
+    win.set_content_align("left")
+    check(set(win.selected_ids()) == {"t1", "f1"}, "重绘保留全部选中项")
+    generation = win._selection_generation
+    win.set_rows(rows, pvs)
+    win._on_header_clicked(3)
+    check(win._selection_generation == generation and set(win.selected_ids()) == {"t1", "f1"},
+          "无变化刷新及排序不会改变选区代数")
+    check(win.btn_batch_save.isEnabled() and not win.btn_save.isEnabled(), "多选只启用批量操作")
+    check(win.table.cellWidget(0, 2) is not None, "每行提供复制按钮")
+    win.table.clearSelection()
+    win._sort_col = None
+    win._render_rows()
+    win.set_content_align("center")
     center_v = int(Qt.AlignmentFlag.AlignCenter.value)
     check(win.table.item(0, 1).textAlignment() == center_v,
           "默认居中：内容预览列是居中对齐")
@@ -1056,7 +1074,7 @@ def main():
     check(win.table.item(0, 1).textAlignment() == int(Qt.AlignmentFlag.AlignLeft.value)
           and win._align_btn_left.isChecked(), "点「靠左」后整列变左对齐")
     win.set_content_align("right")
-    check(win.table.item(0, 2).textAlignment() == int(Qt.AlignmentFlag.AlignRight.value),
+    check(win.table.item(0, 3).textAlignment() == int(Qt.AlignmentFlag.AlignRight.value),
           "点「靠右」后数值列也右对齐")
     # 表头不跟着变：按钮只管下面的数据行
     check(bool(win.table.horizontalHeader().defaultAlignment()
@@ -1066,14 +1084,14 @@ def main():
 
     # 点表头排序：升降序切换，预览列不参与
     win._sort_col = None
-    win._on_header_clicked(2)
+    win._on_header_clicked(3)
     check([i.id for i in win.items] == ["t1", "i1", "f1"], "按大小升序")
-    win._on_header_clicked(2)
+    win._on_header_clicked(3)
     check([i.id for i in win.items] == ["f1", "i1", "t1"], "再点一次变降序")
     win._on_header_clicked(0)
     check([i.id for i in win.items] == ["t1", "i1", "f1"], "按类型排（文本→图片→文件）")
     win._on_header_clicked(1)
-    check(win._sort_col == 0, "点「内容预览」列不排序（那列单击是看全文）")
+    check(win._sort_col == 0, "点「内容预览」列不排序（双击内容查看全文）")
     win._sort_col = None
     win._render_rows()
 

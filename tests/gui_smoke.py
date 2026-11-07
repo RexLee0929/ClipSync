@@ -115,18 +115,19 @@ def main():
     check(version_string().startswith("1."), f"客户端版本线是 1.x（{version_string()}）")
     check("服务端 v0." in ver_text, "服务端版本线是 0.x，与客户端区分开")
 
-    print("\n[B2] 单击预览 / 双击复制")
+    print("\n[B2] 双击预览 / 复制按钮")
     from clipsync_win.ui import PreviewDelegate
 
     check(isinstance(ctrl.window.table.itemDelegateForColumn(1), PreviewDelegate),
           "内容预览列由自绘 delegate 画缩略图")
-    ctrl.fetch_selected = lambda: None          # 双击会去下载，这里只验分发
-    ctrl.window._on_cell_clicked(0, 1)
-    check(ctrl.window._preview_timer.isActive(), "单击「内容预览」列 → 准备弹预览")
-    ctrl.window._on_double_click(None)
-    check(not ctrl.window._preview_timer.isActive(), "双击取消预览（改去复制，不被打断）")
-    ctrl.window._on_cell_clicked(0, 3)
-    check(not ctrl.window._preview_timer.isActive(), "单击其它列只是选中，不弹预览")
+    with patch.object(ctrl, "preview_item") as preview_item, patch.object(ctrl, "fetch_item") as fetch_item:
+        ctrl.window._on_cell_double_clicked(0, 1)
+        check(preview_item.call_args.args == ("id-text-0001", KIND_TEXT) and not fetch_item.called,
+              "双击内容列预览且不复制")
+        ctrl.window._on_cell_double_clicked(0, 3)
+        check(preview_item.call_count == 1, "双击其它列不弹预览")
+        ctrl.window.table.cellWidget(0, 2).click()
+        check(fetch_item.call_args.args == ("id-text-0001",), "复制按钮独立触发复制")
 
     ov = ctrl.window.overlay
     ov.show_text("完整正文内容")
@@ -163,8 +164,7 @@ def main():
     ctrl.window.show()
     app.processEvents()
     ctrl.window.set_status("原状态")
-    ctrl.window._preview_row = 0
-    ctrl.window._open_preview()
+    ctrl.window._on_cell_double_clicked(0, 1)
     check(ov.isHidden() and ctrl.window.lbl_phase.text() == "正在取回预览…",
           "下载期间不显示中间弹窗，状态栏提示正在取回")
     first = pool.calls[-1]
@@ -187,12 +187,10 @@ def main():
 
     ctrl.preview_item("old", KIND_TEXT)
     old = pool.calls[-1]
-    ctrl.window._on_cell_clicked(0, 1)
-    old[1](old[0]())
-    check(ov.isHidden(), "再次点击后旧请求不能弹出预览")
-    ctrl.window._preview_timer.stop()
-    ctrl.window._open_preview()
+    ctrl.window._on_cell_double_clicked(0, 1)
     latest = pool.calls[-1]
+    old[1](old[0]())
+    check(ov.isHidden(), "再次双击后旧请求不能弹出预览")
     old[2]("旧请求失败")
     check(ov.isHidden() and ctrl.window.lbl_phase.text() == "正在取回预览…",
           "旧请求失败不会关闭新请求或清除其状态")
@@ -208,18 +206,12 @@ def main():
     hidden[1](hidden[0]())
     check(ov.isHidden() and ctrl.window.lbl_phase.text() == "原状态",
           "隐藏后重新显示窗口，旧预览不会弹出")
-    ctrl.preview_item("double", KIND_TEXT)
-    double = pool.calls[-1]
-    ctrl.window._on_double_click(None)
-    double[1](double[0]())
-    check(ov.isHidden(), "双击复制会取消等待中的预览")
-
     ctrl.preview_item("cancel", KIND_TEXT)
     canceled = pool.calls[-1]
-    ctrl.window._on_cell_clicked(0, 3)
+    ctrl.window.table.selectRow(1)
     canceled[1](canceled[0]())
     check(ov.isHidden() and ctrl.window.lbl_phase.text() == "原状态",
-          "点击其它列取消等待中的预览")
+          "选中其他行取消等待中的预览")
     notices = []
     old_flash = ctrl.flash
     ctrl.flash = lambda text, level="info": notices.append((text, level))

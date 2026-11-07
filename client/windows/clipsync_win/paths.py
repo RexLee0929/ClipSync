@@ -6,13 +6,13 @@
   * 配置      = <安装目录>\\config.json   ← 设置与 exe 同目录，跟着程序走，方便备份/迁移
                 不可写时（例如装到了 Program Files 且未提权）自动回落到 %APPDATA%\\ClipSync，
                 并在界面上如实显示实际路径。
+  * 保存内容  = 配置目录下的 Storage\\
+  * 缓存      = 配置目录下的 Cache\\，临时下载位于 Cache\\temp\\
   * 崩溃转储  = <安装目录>\\error.log     ← 未处理异常时写这里
   * 数据根    = 默认 %LOCALAPPDATA%\\ClipSync，**用户可在设置里改成任意目录**
                 （例如 D:\\ClipSyncData）。其下：
                   vault.json   登录凭据（DPAPI 加密）
                   logs\\        运行日志
-                  cache\\       缩略图等可重建内容
-                  temp\\        取回文件时的中转目录
 
 优先级（逐级覆盖，便于排障与便携部署）：
   环境变量 CLIPSYNC_CONFIG_DIR / CLIPSYNC_DATA_DIR
@@ -123,6 +123,9 @@ def config_dir() -> str:
     global _config_cache
     if _config_cache:
         return _config_cache
+    if getattr(sys, "_clipsync_dev", False):
+        _config_cache = _adopt(os.path.join(_local_base(), "ClipSync-Dev", "config"))
+        return _config_cache
 
     env = (os.environ.get(ENV_CONFIG_DIR) or "").strip()
     if env:
@@ -151,6 +154,8 @@ def config_fallback_dir() -> str:
 
 # --------------------------------------------------------------------------- 数据根
 def default_data_root() -> str:
+    if getattr(sys, "_clipsync_dev", False):
+        return os.path.join(_local_base(), "ClipSync-Dev", "data")
     env = (os.environ.get(ENV_DATA_DIR) or "").strip()
     if env:
         return os.path.abspath(env)
@@ -165,6 +170,9 @@ def data_root() -> str:
 def set_data_root(path: str):
     """设置用户自定义的数据根（空串 = 恢复默认）。立即生效，不做迁移。"""
     global _data_root_override
+    if getattr(sys, "_clipsync_dev", False):
+        _data_root_override = ""
+        return
     path = (path or "").strip()
     _data_root_override = os.path.abspath(os.path.expandvars(os.path.expanduser(path))) if path else ""
 
@@ -178,8 +186,13 @@ def data_dir() -> str:
     return _adopt(data_root())
 
 
+def storage_dir() -> str:
+    """用户主动保存内容的持久目录；不迁移既有文件。"""
+    return _adopt(os.path.join(config_dir(), "Storage"))
+
+
 def cache_dir() -> str:
-    return _adopt(os.path.join(data_root(), "cache"))
+    return _adopt(os.path.join(config_dir(), "Cache"))
 
 
 def log_dir() -> str:
@@ -189,9 +202,9 @@ def log_dir() -> str:
 def temp_dir() -> str:
     """进程临时目录：取回的「文件」类型内容会落在这里供粘贴。
 
-    放在数据根下而不是系统 %TEMP%，这样「缓存位置可自定义」对临时文件同样成立。
+    放在缓存目录下而不是系统 %TEMP%，这样缓存位置对临时文件同样成立。
     """
-    return _adopt(os.path.join(data_root(), "temp"))
+    return _adopt(os.path.join(cache_dir(), "temp"))
 
 
 # --------------------------------------------------------------------------- 具体文件
@@ -216,6 +229,7 @@ def ensure_layout() -> dict:
         "程序目录": install_dir(),
         "配置目录": config_dir(),
         "数据目录": data_dir(),
+        "存储目录": storage_dir(),
         "日志目录": log_dir(),
         "缓存目录": cache_dir(),
         "临时目录": temp_dir(),
@@ -232,6 +246,7 @@ def describe() -> dict:
         "data_root": data_root(),
         "data_root_default": default_data_root(),
         "data_root_custom": is_custom_data_root(),
+        "storage": storage_dir(),
         "logs": log_dir(),
         "cache": cache_dir(),
         "temp": temp_dir(),
@@ -266,7 +281,7 @@ def migrate_legacy(config_only: bool = False) -> list:
     数据目录里的 vault.json 沿用原逻辑。
     """
     actions = []
-    if not _IS_WIN:
+    if not _IS_WIN or getattr(sys, "_clipsync_dev", False):
         return actions
     # 显式指定了配置/数据目录（便携部署或测试）时不做迁移，避免污染
     if (os.environ.get(ENV_CONFIG_DIR) or "").strip() or (os.environ.get(ENV_DATA_DIR) or "").strip():
@@ -373,5 +388,5 @@ __all__ = [
     "data_dir", "data_root", "default_data_root", "describe", "ensure_layout",
     "install_dir", "is_custom_data_root", "is_dir_writable", "is_frozen", "is_portable_config",
     "log_dir", "migrate_legacy", "move_dir_contents", "portable_config_dir", "resource_path",
-    "set_data_root", "settings_file", "temp_dir", "vault_file", "bootstrap_from_settings",
+    "set_data_root", "settings_file", "storage_dir", "temp_dir", "vault_file", "bootstrap_from_settings",
 ]

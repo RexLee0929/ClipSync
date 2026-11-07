@@ -72,7 +72,8 @@ from clipsync_win.version import version_string
 if not props_version(_PROPS) or props_version(_PROPS) == "0.0.0" or props_version(_PROPS) != version_string():
     raise SystemExit("版本源无效，停止打包")
 from build_windows import write_version_file
-version_file = write_version_file()
+dev_build = os.environ.get("CLIPSYNC_BUILD_DEV") == "1"
+version_file = write_version_file(dev_build)
 
 a = Analysis(
     [str(SPEC_DIR / "main.py")],
@@ -82,7 +83,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(SPEC_DIR / "dev_runtime_hook.py")] if dev_build else [],
     excludes=excludes,
     noarchive=False,
 )

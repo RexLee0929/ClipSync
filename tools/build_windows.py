@@ -72,9 +72,10 @@ def ensure_venv(path: Path, quiet: bool = False) -> Path:
 
 
 # --------------------------------------------------------------------------- 版本资源
-def write_version_file() -> Path:
-    BUILD.mkdir(parents=True, exist_ok=True)
-    p = BUILD / "file_version.txt"
+def write_version_file(dev: bool = False) -> Path:
+    version_dir = BUILD / "dev" if dev else BUILD
+    version_dir.mkdir(parents=True, exist_ok=True)
+    p = version_dir / "file_version.txt"
     props = ET.parse(ROOT / "installer" / "version.props")
     company = props.findtext(".//Company")
     product = props.findtext(".//Product")
@@ -82,6 +83,7 @@ def write_version_file() -> Path:
     if not all((company, product, copyright_text)):
         raise SystemExit("version.props 缺少产品元数据")
     quad = f"({VERSION_MAJOR}, {VERSION_MINOR}, {VERSION_PATCH}, {VERSION_BUILD})"
+    display_version = f"{version_string()} Dev" if dev else version_string()
     content = f"""VSVersionInfo(
   ffi=FixedFileInfo(
     filevers={quad},
@@ -100,7 +102,7 @@ def write_version_file() -> Path:
         u'080404b0',
         [StringStruct(u'CompanyName', {company!r}),
          StringStruct(u'FileDescription', {product!r}),
-         StringStruct(u'FileVersion', u'{version_string()}'),
+         StringStruct(u'FileVersion', u'{display_version}'),
          StringStruct(u'InternalName', u'{APP_NAME}'),
          StringStruct(u'LegalCopyright', {copyright_text!r}),
          StringStruct(u'OriginalFilename', u'{APP_NAME}.exe'),
@@ -224,7 +226,7 @@ def _legacy_build_files(dist: Path, toc: Path) -> dict[str, str]:
         raise SystemExit(f"无法核验旧构建记录：{exc}")
 
 
-def _publish_build(source: Path, dist: Path):
+def _publish_build(source: Path, dist: Path, dev: bool = False):
     """仅替换清单中内容未改变的文件，不删除旧文件或用户目录。"""
     files = {}
     for path in source.rglob("*"):
@@ -256,7 +258,7 @@ def _publish_build(source: Path, dist: Path):
         except (OSError, ValueError) as exc:
             raise SystemExit(f"无法读取构建清单：{exc}")
     else:
-        old, old_names = _legacy_build_files(dist, BUILD / "pyi" / "clipsync" / "COLLECT-00.toc")
+        old, old_names = ({}, []) if dev else _legacy_build_files(dist, BUILD / "pyi" / "clipsync" / "COLLECT-00.toc")
     new_names = {name.casefold() for name in files}
     for name in old_names:
         path = dist / name
@@ -304,8 +306,8 @@ def _publish_build(source: Path, dist: Path):
         os.replace(source / name, dest)
 
 
-def build_exe(py: Path, clean: bool):
-    dist = ARTIFACTS / APP_NAME
+def build_exe(py: Path, clean: bool, dev: bool = False):
+    dist = ARTIFACTS / (f"{APP_NAME}-Dev" if dev else APP_NAME)
     _assert_not_running(dist / f"{APP_NAME}.exe")
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".clipsync-build-", dir=ARTIFACTS) as tmp:
@@ -314,11 +316,16 @@ def build_exe(py: Path, clean: bool):
                "--workpath", str(root / "work")]
         if clean:
             cmd.append("--clean")
-        run(cmd)
+        env = dict(os.environ)
+        env.pop("CLIPSYNC_BUILD_DEV", None)
+        if dev:
+            env["CLIPSYNC_BUILD_DEV"] = "1"
+        log("$ " + " ".join(str(c) for c in cmd))
+        subprocess.run([str(c) for c in cmd], cwd=str(ROOT), check=True, env=env)
         source = root / "dist" / APP_NAME
         if not (source / f"{APP_NAME}.exe").is_file():
             raise SystemExit(f"未找到产物：{source / (APP_NAME + '.exe')}")
-        _publish_build(source, dist)
+        _publish_build(source, dist, dev)
     exe = dist / f"{APP_NAME}.exe"
     log(f"程序本体：{exe}（{exe.stat().st_size / 1048576:.1f} MB）")
     return exe
@@ -366,6 +373,7 @@ def main():
     ap.add_argument("--venv", default=str(ROOT / ".build-venv"), help="构建用虚拟环境目录")
     ap.add_argument("--no-installer", action="store_true", help="不生成安装包")
     ap.add_argument("--clean", action="store_true", help="PyInstaller 清理缓存后重新构建")
+    ap.add_argument("--dev", action="store_true", help="生成独立隔离的 Dev 绿色版（不生成安装器）")
     ap.add_argument("--skip-build", action="store_true", help="只做检查，不实际打包")
     args = ap.parse_args()
 
@@ -376,11 +384,17 @@ def main():
         log("检查模式：跳过打包")
         return 0
 
-    py = ensure_venv(Path(args.venv))
-    ensure_icon(py)
-    build_exe(py, args.clean)
-    run([py, str(check), "--stage", "exe"])
-    if not args.no_installer:
+    if args.dev:
+        py = Path(args.venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if not py.is_file():
+            raise SystemExit(f"未找到已有构建环境：{py}")
+    else:
+        py = ensure_venv(Path(args.venv))
+        ensure_icon(py)
+    build_exe(py, args.clean, args.dev)
+    if not args.dev:
+        run([py, str(check), "--stage", "exe"])
+    if not args.dev and not args.no_installer:
         build_payload(py)
         build_installer()
         run([py, str(check), "--stage", "installer"])

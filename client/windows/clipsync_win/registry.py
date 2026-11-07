@@ -128,6 +128,9 @@ class _SandboxKey:
 
 def _sandbox_path() -> str:
     """沙箱文件路径（未启用时返回空串）。"""
+    if getattr(sys, "_clipsync_dev", False):
+        from clipsync_win import paths
+        return os.path.join(paths.config_dir(), "registry.json")
     return (os.environ.get(ENV_SANDBOX) or "").strip()
 
 
@@ -157,6 +160,8 @@ def autostart_target(flags: str = "--silent") -> str:
 
 
 def is_autostart_enabled() -> bool:
+    if getattr(sys, "_clipsync_dev", False):
+        return False
     if not _IS_WIN:
         return False
     try:
@@ -172,6 +177,8 @@ def is_autostart_enabled() -> bool:
 
 def set_autostart(on: bool, flags: str = "--silent") -> bool:
     """写入 / 取消开机启动。返回是否操作成功。"""
+    if getattr(sys, "_clipsync_dev", False):
+        return not on
     if not _IS_WIN:
         return False
     try:
@@ -194,6 +201,8 @@ def sync_autostart(enabled: bool, flags: str = "--silent") -> str:
 
     返回实际结果：on / off / failed。
     """
+    if getattr(sys, "_clipsync_dev", False):
+        return "failed" if enabled else "off"
     if not _IS_WIN:
         return "off"
     exists = is_autostart_enabled()

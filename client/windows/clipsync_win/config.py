@@ -53,6 +53,9 @@ class Settings:
     active: int = 0
     auto_upload: bool = False
     auto_sync: bool = False
+    auto_history_sync: bool = field(default_factory=lambda: not getattr(sys, "_clipsync_dev", False))
+    history_sync_interval_seconds: int = 5
+    auto_sync_interval_seconds: int = 5
     auto_upload_text: bool = True
     auto_upload_image: bool = True
     auto_upload_file: bool = False
@@ -63,7 +66,7 @@ class Settings:
     #: 列表里把文本预览遮掉一部分（只露开头几个字），避免旁人一眼看光
     mask_text_preview: bool = True
     history_limit: int = 50
-    hotkey: str = "Ctrl+Alt+V"
+    hotkey: str = field(default_factory=lambda: "" if getattr(sys, "_clipsync_dev", False) else "Ctrl+Alt+V")
     #: 连接卡片上延迟的自动刷新间隔（秒）；0 = 只手动刷新
     latency_refresh_seconds: int = 60
     minimize_to_tray: bool = True
@@ -144,7 +147,15 @@ class Settings:
                 continue
             cur = getattr(self, name, None)
             dflt = getattr(defaults, name, None)
-            if isinstance(dflt, bool):
+            if name in ("history_sync_interval_seconds", "auto_sync_interval_seconds"):
+                if isinstance(cur, bool):
+                    cur = dflt
+                try:
+                    cur = int(cur)
+                except (TypeError, ValueError, OverflowError):
+                    cur = dflt
+                setattr(self, name, max(1, min(3600, cur)))
+            elif isinstance(dflt, bool):
                 # bool 要单独判：它是 int 的子类，不能走下面的 int 分支
                 if not isinstance(cur, bool):
                     setattr(self, name, bool(cur) if cur in (0, 1) else dflt)

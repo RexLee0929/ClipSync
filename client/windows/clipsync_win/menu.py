@@ -37,6 +37,7 @@ SHOW_WINDOW = "show-window"
 
 #: 可勾选项的命令 id（与设置页双向同步）
 CHECK_AUTO = "opt-auto-upload"
+CHECK_HISTORY_SYNC = "opt-history-sync"
 CHECK_THUMB = "opt-thumbnails"
 CHECK_TRAY = "opt-stay-on-tray"
 
@@ -84,7 +85,7 @@ def build(email: str) -> List[Menu]:
     return [
         ("同步(&S)", [
             Of("上传剪贴板", UPLOAD_CLIP, "upload", "Ctrl+Alt+V"),
-            Of("上传文件…", UPLOAD_FILE, "file", "Ctrl+O"),
+            Of("上传文件", UPLOAD_FILE, "file", "Ctrl+O"),
             Sep(),
             Of("刷新列表", REFRESH, "refresh", "F5"),
         ]),
@@ -92,22 +93,23 @@ def build(email: str) -> List[Menu]:
         # 帮助保留通行的 &H，历史改用 &R（Record）
         ("历史(&R)", [
             Of("取回并复制到剪贴板", FETCH, "download", "Enter"),
-            Of("另存为…", SAVE_AS, "save-as", "Ctrl+S"),
+            Of("另存为", SAVE_AS, "save-as", "Ctrl+S"),
             Sep(),
             Of("删除选中", DELETE, "trash", "Del"),
-            Of("清空全部历史…", CLEAR_ALL, "clean"),
+            Of("清空全部历史", CLEAR_ALL, "clean"),
         ]),
         ("选项(&O)", [
             # 可勾选项按规范不配自身图标：勾上时图标列画强调色勾，
             # 没勾上时图标列留空 —— 同组各行的文本因此天然左对齐。
             Check("自动上传", CHECK_AUTO, "auto", "on"),
+            Check("自动同步历史", CHECK_HISTORY_SYNC, "history-sync", "on"),
             Check("显示图片缩略图", CHECK_THUMB, "thumb", "on"),
             Sep(),
             Check("关闭窗口时驻留托盘", CHECK_TRAY, "tray", "on"),
         ]),
         ("工具(&T)", [
-            Of("账号 / 服务器…", ACCOUNT, "server"),
-            Of("设置…", SETTINGS, "settings", "Ctrl+,"),
+            Of("账号 / 服务器", ACCOUNT, "server"),
+            Of("设置", SETTINGS, "settings", "Ctrl+,"),
             Sep(),
             Of("打开配置目录", OPEN_CONFIG, "folder"),
             Of("打开数据目录", OPEN_DATA, "db"),

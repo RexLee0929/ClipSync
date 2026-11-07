@@ -48,6 +48,9 @@ class HotkeyManager:
 
     def install(self, app, hwnd: int, combos, callback: Callable[[], None]) -> bool:
         """combos: ['Ctrl+Alt+V']，callback 在热键按下时调用。"""
+        if getattr(sys, "_clipsync_dev", False):
+            self.error = "开发版不支持注册全局热键"
+            return False
         if not self.enabled:
             self.error = "非 Windows 平台"
             return False

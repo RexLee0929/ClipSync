@@ -33,6 +33,10 @@ def checked_pixmap(name, size):
     return icons.pixmap(name, "#1B1B1B", size, dpr=1)
 
 
+def test_history_action_and_video_keys_exist():
+    assert {"copy", "video"} <= icons.TABLE.keys()
+
+
 @pytest.mark.parametrize("name", sorted(icons.TABLE))
 @pytest.mark.parametrize("size", [16, 24])
 def test_each_icon_pixels(name, size):

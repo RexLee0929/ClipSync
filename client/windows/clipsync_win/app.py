@@ -6,6 +6,8 @@ import argparse
 import copy
 import json
 import logging
+import ntpath
+import re
 import tempfile
 import threading
 from dataclasses import asdict
@@ -38,6 +40,63 @@ from clipsync_win.version import (
     version_quad, version_string,
 )
 from clipsync_win.workers import WorkerPool
+
+
+def _suggested_save_name(payload):
+    name = ntpath.basename((payload.name or "").replace("/", "\\"))
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ")
+    if name and not re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.I):
+        return name
+    if payload.kind == framing.KIND_TEXT:
+        ext = ".txt"
+    else:
+        ext = {
+            "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+            "image/webp": ".webp", "image/heic": ".heic", "image/heif": ".heif",
+            "image/bmp": ".bmp", "image/tiff": ".tiff",
+        }.get((payload.mime or "").split(";", 1)[0].strip().lower(), ".bin")
+    return "clipboard" + ext
+
+
+def _atomic_save_as(path: str, body: bytes, still_current=None):
+    """写入同目录临时文件，成功后才替换目标；目标中途变化时拒绝覆盖。"""
+    import stat
+
+    path = os.path.abspath(path)
+    directory = os.path.dirname(path)
+
+    def identity():
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise OSError("目标不是普通文件，拒绝覆盖")
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    original = identity()
+    fd, temporary = tempfile.mkstemp(prefix=".clipsync-save-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if still_current is not None and not still_current():
+            raise OSError("账号或选择已变化，保存已取消")
+        if identity() != original:
+            raise OSError("目标文件已变化，未覆盖，请重新选择")
+        if original is None:
+            # 避免从选择到写入之间出现的新文件被覆盖。
+            if os.name == "nt":
+                os.rename(temporary, path)
+            else:
+                os.link(temporary, path)
+                os.unlink(temporary)
+        else:
+            os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 class CredentialSavedError(OSError):
@@ -122,8 +181,11 @@ class Controller(QObject):
         self.clip_timer.setInterval(max(200, self.settings.auto_debounce_ms))
         self.clip_timer.timeout.connect(self.auto_tick)
         self.sync_timer = QTimer(self)
-        self.sync_timer.setInterval(5000)
+        self.sync_timer.setInterval(self.settings.auto_sync_interval_seconds * 1000)
         self.sync_timer.timeout.connect(self.auto_sync_tick)
+        self.history_timer = QTimer(self)
+        self.history_timer.setInterval(self.settings.history_sync_interval_seconds * 1000)
+        self.history_timer.timeout.connect(self.auto_refresh_history)
 
         # 延迟自动刷新（间隔在设置 → 服务器页里配；0 = 只手动刷新）
         self.latency_timer = QTimer(self)
@@ -193,6 +255,7 @@ class Controller(QObject):
             self.set_phase(f"退出时保存设置失败：{exc}", error=True)
         self.clip_timer.stop()
         self.sync_timer.stop()
+        self.history_timer.stop()
         self.latency_timer.stop()
         if self.pool._live:
             self.set_phase("正在等待后台任务完成后退出…")
@@ -898,10 +961,26 @@ class Controller(QObject):
         self._report(parent, message)
 
     # ------------------------------------------------------------------ 刷新
-    def refresh(self):
-        if not self.client:
-            self.bootstrap()
+    def auto_refresh_history(self):
+        if (not self.client or self._quitting or not self.settings.auto_history_sync
+                or getattr(self, "_history_refresh_token", None) is not None
+                or getattr(self, "_manual_refresh_tokens", set())):
             return
+        self.refresh(automatic=True)
+
+    def refresh(self, automatic=False):
+        if not self.client:
+            if not automatic:
+                self.bootstrap()
+            return
+        token = object()
+        history_epoch = getattr(self, "_history_epoch", 0)
+        if automatic:
+            self._history_refresh_token = token
+        else:
+            if not hasattr(self, "_manual_refresh_tokens"):
+                self._manual_refresh_tokens = set()
+            self._manual_refresh_tokens.add(token)
         limit = self.settings.history_limit
         client = self.client
         generation = self._auth_generation
@@ -918,11 +997,26 @@ class Controller(QObject):
             quota = client.me().get("quota", {})
             return items, previews, quota
 
-        self.pool.submit(
-            work,
-            on_done=lambda result: self._on_refreshed(result) if current() else None,
-            on_error=lambda e: self._handle_error(e, "刷新失败") if current() else None,
-        )
+        def finish():
+            if automatic and self._history_refresh_token is token:
+                self._history_refresh_token = None
+            elif not automatic:
+                self._manual_refresh_tokens.discard(token)
+            return current() and (not automatic or (self.settings.auto_history_sync
+                    and history_epoch == getattr(self, "_history_epoch", 0)))
+
+        def done(result):
+            if finish():
+                self._on_refreshed(result)
+
+        def failed(error):
+            if finish():
+                if automatic:
+                    self.log.warning("自动刷新历史失败：%s", error)
+                else:
+                    self._handle_error(error, "刷新失败")
+
+        self.pool.submit(work, on_done=done, on_error=failed)
 
     def _on_refreshed(self, payload):
         items, previews, quota = payload
@@ -963,15 +1057,11 @@ class Controller(QObject):
         if not path or client is not self.client or generation != self._auth_generation:
             return
         try:
-            with open(path, "rb") as f:
-                data = f.read()
+            cap = cb.capture_file(path)
         except Exception as e:
             dialog.error(self.window, "读不到这个文件", str(e))
             return
-        import mimetypes
-
-        mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-        self._upload_captured(cb.Captured(framing.KIND_FILE, data, os.path.basename(path), mime))
+        self._upload_captured(cap)
 
     def _clipboard_changed(self):
         self._clipboard_revision += 1
@@ -1150,12 +1240,19 @@ class Controller(QObject):
 
     # ------------------------------------------------------------------ 下载 / 管理
     def fetch_selected(self):
-        item_id = self.window.selected_id()
+        self.fetch_item(self.window.selected_id())
+
+    def fetch_item(self, item_id):
         if not item_id or not self._ensure():
             return
-
         client = self.client
         generation = self._auth_generation
+        if getattr(sys, "_clipsync_dev", False) and not dialog.confirm(
+                self.window, "共享剪贴板提示",
+                "系统剪贴板与正式版共享，复制内容可能触发正式版自动上传。是否继续？", "继续"):
+            return
+        if client is not self.client or generation != self._auth_generation or self._quitting:
+            return
 
         def work():
             return client.download(item_id)
@@ -1197,10 +1294,10 @@ class Controller(QObject):
             self.window.set_status(previous)
 
     def preview_item(self, item_id: str, kind: int):
-        """单击「内容预览」：把正文取回来在浮层里看全文 / 看大图。
+        """双击「内容预览」：把正文取回来在浮层里看全文 / 看大图。
 
         列表里只有 60px 缩略图和 240 字摘要，所以这里必须真下载一次（按需，点开才拉）。
-        双击仍然是「取回并复制」，两条路互不影响。
+        复制操作由列表中的独立按钮触发。
         """
         self.cancel_preview()
         request = self._preview_request
@@ -1230,7 +1327,7 @@ class Controller(QObject):
             if payload.kind == framing.KIND_TEXT:
                 self.window.overlay.show_text(payload.text())
                 return
-            if payload.kind == framing.KIND_IMAGE:
+            if framing.display_kind(payload.kind, payload.name, payload.mime) == framing.KIND_IMAGE:
                 pm = QPixmap()
                 if pm.loadFromData(payload.body) and not pm.isNull():
                     self.window.overlay.show_image(pm)
@@ -1249,36 +1346,137 @@ class Controller(QObject):
         self.pool.submit(work, on_done=done, on_error=failed)
 
     def save_selected(self):
-        item_id = self.window.selected_id()
-        if not item_id or not self._ensure():
+        ids = self.window.selected_ids()
+        if len(ids) != 1 or not self._ensure():
+            return
+        item_id = ids[0]
+        if not item_id:
             return
         client = self.client
         generation = self._auth_generation
-        pv = self.window.previews.get(item_id)
-        default = (pv.name if pv else "") or "clipboard.bin"
-        path, _ = QFileDialog.getSaveFileName(self.window, "另存为", default)
-        if not path or client is not self.client or generation != self._auth_generation:
-            return
+        selection_generation = self.window._selection_generation
+        self._save_request = getattr(self, "_save_request", 0) + 1
+        request = self._save_request
+
+        def current():
+            return (not self._quitting and request == self._save_request
+                    and client is self.client and generation == self._auth_generation
+                    and selection_generation == self.window._selection_generation
+                    and self.window.selected_id() == item_id)
 
         def work():
             return client.download(item_id)
 
         def done(payload):
-            if client is not self.client or generation != self._auth_generation:
+            if not current():
+                return
+            path, _ = QFileDialog.getSaveFileName(self.window, "另存为", _suggested_save_name(payload))
+            if not path or not current():
                 return
             try:
-                with open(path, "wb") as f:
-                    f.write(payload.body)
+                _atomic_save_as(path, payload.body, still_current=current)
             except Exception as e:
                 self._handle_error(str(e), "保存失败")
                 return
             self.flash(f"已保存到 {path}", level="ok")
 
-        self.pool.submit(work, on_done=done, on_error=lambda e: self._handle_error(e, "下载失败") if client is self.client and generation == self._auth_generation else None)
+        self.pool.submit(work, on_done=done, on_error=lambda e: self._handle_error(e, "下载失败") if current() else None)
+
+    def save_to_storage(self):
+        ids = self.window.selected_ids()
+        if len(ids) == 1:
+            self._save_selected_batch(paths.storage_dir(), ids)
+
+    def save_batch_to_storage(self):
+        ids = self.window.selected_ids()
+        if len(ids) >= 2:
+            self._save_selected_batch(paths.storage_dir(), ids)
+
+    def save_selected_batch(self):
+        ids = self.window.selected_ids()
+        if len(ids) < 2 or not self._ensure():
+            return
+        client, generation = self.client, self._auth_generation
+        selection_generation = self.window._selection_generation
+        directory = QFileDialog.getExistingDirectory(self.window, "选择保存目录")
+        if (directory and client is self.client and generation == self._auth_generation
+                and selection_generation == self.window._selection_generation
+                and set(ids) == set(self.window.selected_ids())):
+            self._save_selected_batch(directory, ids)
+
+    def _save_selected_batch(self, directory, ids=None):
+        ids = tuple(ids if ids is not None else self.window.selected_ids())
+        if not ids or not self._ensure():
+            return
+        client, generation = self.client, self._auth_generation
+
+        def work():
+            os.makedirs(directory, exist_ok=True)
+            saved, failures = [], []
+            stopped = 0
+            for index, item_id in enumerate(ids):
+                if self._quitting or self.client is not client or self._auth_generation != generation:
+                    stopped = len(ids) - index
+                    break
+                path = None
+                try:
+                    payload = client.download(item_id)
+                    if self._quitting or self.client is not client or self._auth_generation != generation:
+                        stopped = len(ids) - index
+                        break
+                    name = _suggested_save_name(payload)
+                    stem, ext = os.path.splitext(name)
+                    n = 0
+                    while True:
+                        candidate = os.path.join(directory, name if n == 0 else f"{stem} ({n}){ext}")
+                        try:
+                            f = open(candidate, "xb")
+                            path = candidate
+                            break
+                        except FileExistsError:
+                            n += 1
+                    with f:
+                        f.write(payload.body)
+                    saved.append(path)
+                except Exception as exc:
+                    if path is not None:
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                    failures.append(f"{item_id}: {exc}")
+            return saved, failures, stopped
+
+        def done(result):
+            saved, failures, stopped = result
+            if stopped or client is not self.client or generation != self._auth_generation or self._quitting:
+                summary = f"账号已切换或程序退出：已保存 {len(saved)} 项，失败 {len(failures)} 项，未处理 {stopped} 项"
+                if failures:
+                    self._handle_error("\n".join(failures), summary)
+                else:
+                    self.flash(summary, level="warn")
+            else:
+                if failures:
+                    self._handle_error("\n".join(failures), f"已保存 {len(saved)} 项，失败 {len(failures)} 项")
+                else:
+                    self.flash(f"已保存 {len(saved)} 项到 {directory}", level="ok")
+
+        self.pool.submit(work, on_done=done,
+                         on_error=lambda e: self._handle_error(e, "保存失败，部分条目可能已保存")
+                         if client is self.client and generation == self._auth_generation else None)
+
+    def open_storage_dir(self):
+        path = paths.storage_dir()
+        os.makedirs(path, exist_ok=True)
+        logging_setup.open_path(path)
+        self._report(None, f"存储目录：{path}")
 
     def extend_selected(self, seconds: int = 86400):
-        item_id = self.window.selected_id()
-        if not item_id or not self._ensure():
+        ids = self.window.selected_ids()
+        if len(ids) != 1 or not self._ensure():
+            return
+        item_id = ids[0]
+        if not item_id:
             return
 
         client = self.client
@@ -1287,9 +1485,17 @@ class Controller(QObject):
                          on_done=lambda m: (self.flash("有效期已延长", level="ok"), self.refresh()) if client is self.client and generation == self._auth_generation else None,
                          on_error=lambda e: self._handle_error(e, "延长失败") if client is self.client and generation == self._auth_generation else None)
 
+    def delete_one(self):
+        if len(self.window.selected_ids()) == 1:
+            self.delete_selected()
+
+    def delete_batch(self):
+        if len(self.window.selected_ids()) >= 2:
+            self.delete_selected()
+
     def delete_selected(self):
-        item_id = self.window.selected_id()
-        if not item_id or getattr(self, "_history_busy", False) or not self._ensure():
+        item_ids = tuple(self.window.selected_ids())
+        if not item_ids or getattr(self, "_history_busy", False) or not self._ensure():
             return
         client = self.client
         generation = self._auth_generation
@@ -1298,15 +1504,25 @@ class Controller(QObject):
             if getattr(self, "_history_busy", False):
                 return
             if (client is not self.client or generation != self._auth_generation
-                    or self.window.selected_id() != item_id):
+                    or set(self.window.selected_ids()) != set(item_ids)):
                 self.flash("账号或选择已变化，删除已取消，请重新选择后重试。", level="warn")
                 return
             self._history_busy = True
 
-            def done(_):
+            def done(result):
                 self._history_busy = False
-                if client is self.client and generation == self._auth_generation:
-                    self.flash("已删除", level="ok")
+                count, failures, stopped = result
+                if stopped or client is not self.client or generation != self._auth_generation or self._quitting:
+                    summary = f"账号已切换或程序退出：已删除 {count} 项，失败 {len(failures)} 项，未处理 {stopped} 项"
+                    if failures:
+                        self._handle_error("\n".join(failures), summary)
+                    else:
+                        self.flash(summary, level="warn")
+                else:
+                    if failures:
+                        self._handle_error("\n".join(failures), f"已删除 {count} 项，失败 {len(failures)} 项")
+                    else:
+                        self.flash(f"已删除 {count} 项", level="ok")
                     self.refresh()
 
             def error(e):
@@ -1314,14 +1530,28 @@ class Controller(QObject):
                 if client is self.client and generation == self._auth_generation:
                     # 使操作失败前发出的刷新失效，避免旧结果覆盖错误提示。
                     self._refresh_generation = getattr(self, "_refresh_generation", 0) + 1
-                    self._handle_error(e, "删除失败")
+                    self._handle_error(e, "删除失败，部分条目可能已删除")
+                    self.refresh()
+
+            def work():
+                count, failures, stopped = 0, [], 0
+                for index, item_id in enumerate(item_ids):
+                    if self._quitting or self.client is not client or self._auth_generation != generation:
+                        stopped = len(item_ids) - index
+                        break
+                    try:
+                        client.delete(item_id)
+                        count += 1
+                    except Exception as exc:
+                        failures.append(f"{item_id}: {exc}")
+                return count, failures, stopped
 
             try:
-                self.pool.submit(lambda: client.delete(item_id), on_done=done, on_error=error)
+                self.pool.submit(work, on_done=done, on_error=error)
             except Exception as e:
                 error(e)
 
-        self.window.request_history_confirmation(confirm, item_id)
+        self.window.request_history_confirmation(confirm, item_ids)
 
     def clear_all(self):
         if getattr(self, "_history_busy", False) or not self._ensure():
@@ -1362,6 +1592,10 @@ class Controller(QObject):
 
     def apply_settings(self):
         s = self.settings
+        if self.sync_timer.interval() != s.auto_sync_interval_seconds * 1000:
+            self.sync_timer.setInterval(s.auto_sync_interval_seconds * 1000)
+        if self.history_timer.interval() != s.history_sync_interval_seconds * 1000:
+            self.history_timer.setInterval(s.history_sync_interval_seconds * 1000)
         enabled = bool(getattr(s, "auto_sync", False))
         if enabled != self._sync_enabled:
             self._sync_enabled = enabled
@@ -1372,6 +1606,15 @@ class Controller(QObject):
                 self.auto_sync_tick()
             else:
                 self.sync_timer.stop()
+        history_enabled = bool(s.auto_history_sync)
+        if history_enabled != getattr(self, "_history_enabled", False):
+            self._history_enabled = history_enabled
+            self._history_epoch = getattr(self, "_history_epoch", 0) + 1
+            if history_enabled:
+                self.history_timer.start()
+                self.auto_refresh_history()
+            else:
+                self.history_timer.stop()
         self.clip_timer.setInterval(max(200, s.auto_debounce_ms))
         if s.auto_upload:
             self.clip_timer.start()
@@ -1449,12 +1692,21 @@ class Controller(QObject):
         """查看菜单里的可勾选项（规范 §五.4：菜单与设置是同一状态的两个视图）。"""
         if group == "auto":
             self.set_auto_upload(on)
+        elif group == "history-sync":
+            self.settings.auto_history_sync = bool(on)
+            self.save_settings()
+            self.apply_settings()
+            self.flash(f"自动同步历史已{'开启' if on else '关闭'}")
         elif group == "thumb":
             self.set_thumbnails(on)
         elif group == "tray":
             self.set_minimize_to_tray(on)
 
     def set_auto_upload(self, on: bool):
+        if (getattr(sys, "_clipsync_dev", False) and on and not self.settings.auto_upload
+                and not dialog.confirm(self.window, "开发版同步风险", "自动上传会读取系统剪贴板并修改共享服务器的数据，可能影响正式版及其他设备。设置会在下次启动后继续生效。", "仍要开启")):
+            self.window.sync_checks(self.settings.auto_upload, self.settings.thumbnails, self.settings.minimize_to_tray)
+            return
         self.settings.auto_upload = bool(on)
         self.save_settings()
         self.apply_settings()
@@ -1510,7 +1762,8 @@ class Controller(QObject):
 
         md = QApplication.clipboard().mimeData()
         references = [os.path.normcase(os.path.realpath(u.toLocalFile())) for u in md.urls() if u.isLocalFile()] if md and md.hasUrls() else []
-        targets = [paths.cache_dir(), paths.temp_dir()]
+        # 临时目录位于 Cache 下，只遍历父目录一次，避免清理后重复访问已删除的子目录。
+        targets = [paths.cache_dir()]
         freed = 0
         errors = []
         for t in targets:
@@ -1561,6 +1814,9 @@ class Controller(QObject):
 
         返回 True 表示确实发生了变化（调用方随后会重启程序）。
         """
+        if getattr(sys, "_clipsync_dev", False):
+            self.notify("数据目录未切换", "Dev 版本使用独立数据目录，不支持更改。", force=True, level="warn")
+            return False
         new_root = (new_root or "").strip()
         old_root = paths.data_root()
         new_abs = os.path.abspath(os.path.expandvars(os.path.expanduser(new_root))) if new_root else paths.default_data_root()

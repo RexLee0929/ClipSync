@@ -72,7 +72,7 @@ APP_MUTEX = f"{APP_ID}.AppMutex"
 SETUP_MUTEX = f"{APP_ID}.SetupMutex"
 
 # Windows 应用用户模型 ID（任务栏图标归组；与安装脚本写入的注册表项一致）
-AUMID = "ClipSync.Desktop.1"
+AUMID = "ClipSync.Desktop.Dev.1" if getattr(_sys, "_clipsync_dev", False) else "ClipSync.Desktop.1"
 
 # 支持的最低 Windows 版本（Inno 的 MinVersion 取同一串）
 MIN_WINDOWS = "10.0.17763"                # Windows 10 1809（LTSC 2019）及以后
@@ -87,7 +87,8 @@ INNO_UNINSTALL_KEY = (f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
 
 def version_string() -> str:
     """给用户看的版本：1.0.0"""
-    return f"{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}"
+    version = f"{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}"
+    return f"{version} Dev" if getattr(_sys, "_clipsync_dev", False) else version
 
 
 def version_quad() -> str:

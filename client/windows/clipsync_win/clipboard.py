@@ -42,6 +42,18 @@ def _png_bytes(img: QImage) -> bytes:
     return bytes(ba.data())
 
 
+def capture_file(path: str, max_file_bytes: Optional[int] = None) -> Optional[Captured]:
+    if max_file_bytes is not None and os.path.getsize(path) > max_file_bytes:
+        return None
+    with open(path, "rb") as f:
+        data = f.read()
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    img = QImage.fromData(data) if mime.startswith("image/") else QImage()
+    if not img.isNull():
+        return Captured(KIND_IMAGE, data, os.path.basename(path), mime, img.width(), img.height())
+    return Captured(KIND_FILE, data, os.path.basename(path), mime)
+
+
 def capture(max_file_bytes: Optional[int] = 8 * 1024 * 1024) -> Optional[Captured]:
     """读取当前剪贴板内容。优先级：图片 > 文件 > 文本。"""
     cb = QApplication.clipboard()
@@ -59,13 +71,9 @@ def capture(max_file_bytes: Optional[int] = 8 * 1024 * 1024) -> Optional[Capture
         local = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
         local = [p for p in local if os.path.isfile(p)]
         if local:
-            path = local[0]
-            size = os.path.getsize(path)
-            if max_file_bytes is None or size <= max_file_bytes:
-                with open(path, "rb") as f:
-                    data = f.read()
-                mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-                return Captured(KIND_FILE, data, os.path.basename(path), mime)
+            captured = capture_file(local[0], max_file_bytes)
+            if captured is not None:
+                return captured
 
     if md.hasText():
         text = md.text()

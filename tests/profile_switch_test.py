@@ -126,12 +126,12 @@ def main():
     ctrl._upload_captured(appmod.cb.Captured(framing.KIND_TEXT, "旧服务器的内容".encode()))
     check(wait(app, lambda: len(ctrl.window.items) == 1), "上传一条内容后列表有 1 条")
 
-    print("\n[1.5] 单击「内容预览」看全文（双击才是复制）")
+    print("\n[1.5] 双击「内容预览」看全文")
     ctrl.window.show()
     app.processEvents()
-    ctrl.window._on_cell_clicked(0, 1)
+    ctrl.window._on_cell_double_clicked(0, 1)
     check(wait(app, lambda: not ctrl.window.overlay.isHidden(), timeout=8),
-          "单击预览列弹出浮层")
+          "双击预览列弹出浮层")
     check(wait(app, lambda: "旧服务器的内容" in ctrl.window.overlay._txt.toPlainText(),
                timeout=8), "浮层里是完整正文（列表里是遮罩过的）")
     ctrl.window.overlay.mousePressEvent(type("E", (), {})())
